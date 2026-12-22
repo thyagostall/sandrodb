@@ -1,6 +1,6 @@
 CC      = cc
 CFLAGS  = -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wconversion -Werror -g -O1 \
-          -fsanitize=address,undefined -fno-omit-frame-pointer
+          -fsanitize=address,undefined -fno-omit-frame-pointer -MMD -MP
 LDFLAGS = -fsanitize=address,undefined
 
 SRC   = $(wildcard src/*.c)
@@ -15,7 +15,7 @@ build/%.o: src/%.c | build
 	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 
 build/%: tests/%.c $(OBJ) | build
-	$(CC) $(CFLAGS) -Isrc $^ $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) -Isrc $(filter %.c %.o,$^) $(LDFLAGS) -o $@
 
 build:
 	mkdir -p build
@@ -23,3 +23,5 @@ build:
 .PHONY: clean
 clean:
 	rm -rf build
+
+-include $(wildcard build/*.d)
