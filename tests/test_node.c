@@ -1,8 +1,17 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "node.h"
+
+static slice str(const char *s) {
+    return (slice){.data = (const uint8_t *)s, .len = (uint16_t)strlen(s)};
+}
+
+static int slice_eq(slice a, slice b) {
+    return a.len == b.len && memcmp(a.data, b.data, a.len) == 0;
+}
 
 static void test_put_get_type(void) {
     uint8_t node[BTREE_PAGE_SIZE] = {0};
@@ -34,10 +43,157 @@ static void test_type_and_key_count_are_independent(void) {
     assert(node_get_key_count(node) == 7);
 }
 
+static void test_put_get_ptr(void) {
+    uint8_t node[BTREE_PAGE_SIZE] = {0};
+    node_put_key_count(node, 3);
+
+    node_put_ptr(node, 0, 5);
+    node_put_ptr(node, 2, 0x0102030405060708);
+
+    assert(node_get_ptr(node, 0) == 5);
+    assert(node_get_ptr(node, 1) == 0);
+    assert(node_get_ptr(node, 2) == 0x0102030405060708);
+}
+
+static void test_ptr_position(void) {
+    uint8_t node[BTREE_PAGE_SIZE] = {0};
+    node_put_key_count(node, 2);
+
+    node_put_ptr(node, 0, 0x11);
+    node_put_ptr(node, 1, 0x22);
+
+    assert(node[4] == 0x11);
+    assert(node[12] == 0x22);
+}
+
+static void test_ptr_does_not_touch_header(void) {
+    uint8_t node[BTREE_PAGE_SIZE] = {0};
+    node_put_type(node, NODE_INTERNAL);
+    node_put_key_count(node, 1);
+
+    node_put_ptr(node, 0, UINT64_MAX);
+
+    assert(node_get_type(node) == NODE_INTERNAL);
+    assert(node_get_key_count(node) == 1);
+}
+
+static void test_first_offset_is_zero(void) {
+    uint8_t node[BTREE_PAGE_SIZE] = {0};
+    node_put_key_count(node, 2);
+
+    assert(node_get_offset(node, 0) == 0);
+}
+
+static void test_put_get_offset(void) {
+    uint8_t node[BTREE_PAGE_SIZE] = {0};
+    node_put_key_count(node, 2);
+
+    node_put_offset(node, 1, 12);
+    node_put_offset(node, 2, 30);
+
+    assert(node_get_offset(node, 1) == 12);
+    assert(node_get_offset(node, 2) == 30);
+}
+
+static void test_offset_position(void) {
+    uint8_t node[BTREE_PAGE_SIZE] = {0};
+    node_put_key_count(node, 2);
+
+    node_put_offset(node, 1, 0x11);
+    node_put_offset(node, 2, 0x22);
+
+    assert(node[20] == 0x11);
+    assert(node[22] == 0x22);
+}
+
+static void test_offset_does_not_touch_ptrs(void) {
+    uint8_t node[BTREE_PAGE_SIZE] = {0};
+    node_put_key_count(node, 2);
+    node_put_ptr(node, 0, UINT64_MAX);
+    node_put_ptr(node, 1, UINT64_MAX);
+
+    node_put_offset(node, 1, UINT16_MAX);
+    node_put_offset(node, 2, UINT16_MAX);
+
+    assert(node_get_ptr(node, 0) == UINT64_MAX);
+    assert(node_get_ptr(node, 1) == UINT64_MAX);
+}
+
+static void test_put_get_kv(void) {
+    uint8_t node[BTREE_PAGE_SIZE] = {0};
+    node_put_key_count(node, 1);
+
+    node_put_kv(node, 0, str("k1"), str("hello"));
+
+    assert(slice_eq(node_get_key(node, 0), str("k1")));
+    assert(slice_eq(node_get_val(node, 0), str("hello")));
+}
+
+static void test_put_get_kvs_in_sequence(void) {
+    uint8_t node[BTREE_PAGE_SIZE] = {0};
+    node_put_key_count(node, 2);
+
+    node_put_kv(node, 0, str("a"), str("1"));
+    node_put_kv(node, 1, str("bb"), str("22"));
+
+    assert(slice_eq(node_get_key(node, 0), str("a")));
+    assert(slice_eq(node_get_val(node, 0), str("1")));
+    assert(slice_eq(node_get_key(node, 1), str("bb")));
+    assert(slice_eq(node_get_val(node, 1), str("22")));
+}
+
+static void test_put_kv_sets_next_offset(void) {
+    uint8_t node[BTREE_PAGE_SIZE] = {0};
+    node_put_key_count(node, 2);
+
+    node_put_kv(node, 0, str("a"), str("1"));
+    node_put_kv(node, 1, str("bb"), str("22"));
+
+    assert(node_get_offset(node, 1) == 4 + 1 + 1);
+    assert(node_get_offset(node, 2) == 6 + 4 + 2 + 2);
+}
+
+static void test_kv_position(void) {
+    uint8_t node[BTREE_PAGE_SIZE] = {0};
+    node_put_key_count(node, 1);
+
+    node_put_kv(node, 0, str("ab"), str("xyz"));
+
+    assert(node[14] == 2);
+    assert(node[16] == 3);
+    assert(memcmp(node + 18, "abxyz", 5) == 0);
+    assert(node_get_key(node, 0).data == node + 18);
+}
+
+static void test_put_get_empty_val(void) {
+    uint8_t node[BTREE_PAGE_SIZE] = {0};
+    node_put_key_count(node, 1);
+
+    node_put_kv(node, 0, str("k"), (slice){0});
+
+    assert(slice_eq(node_get_key(node, 0), str("k")));
+    assert(node_get_val(node, 0).len == 0);
+}
+
 int main(void) {
     test_put_get_type();
     test_put_get_key_count();
     test_type_and_key_count_are_independent();
+
+    test_put_get_ptr();
+    test_ptr_position();
+    test_ptr_does_not_touch_header();
+
+    test_first_offset_is_zero();
+    test_put_get_offset();
+    test_offset_position();
+    test_offset_does_not_touch_ptrs();
+
+    test_put_get_kv();
+    test_put_get_kvs_in_sequence();
+    test_put_kv_sets_next_offset();
+    test_kv_position();
+    test_put_get_empty_val();
 
     printf("ok\n");
     return 0;

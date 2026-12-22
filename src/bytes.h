@@ -2,6 +2,9 @@
 #define BYTES_H
 
 #include <stdint.h>
+#include <string.h>
+
+#include "slice.h"
 
 static inline void put_u16(uint8_t *p, uint16_t v) {
     p[0] = (uint8_t)v;
@@ -32,6 +35,12 @@ static inline uint64_t get_u64(const uint8_t *p) {
          | (uint64_t)p[5] << 40
          | (uint64_t)p[6] << 48
          | (uint64_t)p[7] << 56;
+}
+
+static inline void put_bytes(uint8_t *p, slice s) {
+    if (s.len > 0) {
+        memcpy(p, s.data, s.len);
+    }
 }
 
 #endif
