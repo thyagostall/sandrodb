@@ -1,0 +1,25 @@
+CC      = cc
+CFLAGS  = -std=c11 -Wall -Wextra -Werror -g -O1 \
+          -fsanitize=address,undefined -fno-omit-frame-pointer
+LDFLAGS = -fsanitize=address,undefined
+
+SRC   = $(wildcard src/*.c)
+OBJ   = $(patsubst src/%.c,build/%.o,$(SRC))
+TESTS = $(patsubst tests/%.c,build/%,$(wildcard tests/*.c))
+
+.PHONY: test
+test: $(TESTS)
+	@for t in $(TESTS); do echo "== $$t"; ./$$t || exit 1; done
+
+build/%.o: src/%.c | build
+	$(CC) $(CFLAGS) -Isrc -c $< -o $@
+
+build/%: tests/%.c $(OBJ) | build
+	$(CC) $(CFLAGS) -Isrc $^ $(LDFLAGS) -o $@
+
+build:
+	mkdir -p build
+
+.PHONY: clean
+clean:
+	rm -rf build
