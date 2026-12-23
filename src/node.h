@@ -117,4 +117,13 @@ static inline void node_set_kv(uint8_t *node, uint16_t i, slice key, slice val) 
     node_set_offset(node, i + 1, (uint16_t)(node_get_offset(node, i) + kv_size));
 }
 
+static inline void node_set_entry(uint8_t *node, uint16_t i, uint64_t ptr, slice key, slice val) {
+    node_set_ptr(node, i, ptr);
+    node_set_kv(node, i, key, val);
+}
+
+static inline uint16_t node_get_size(const uint8_t *node) {
+    return (uint16_t)node_kv_pos(node, node_get_key_count(node));
+}
+
 #endif

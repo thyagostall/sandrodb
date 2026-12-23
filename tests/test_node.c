@@ -175,6 +175,58 @@ static void test_set_get_empty_val(void) {
     assert(node_get_val(node, 0).len == 0);
 }
 
+static void test_empty_node_size(void) {
+    uint8_t node[BTREE_PAGE_SIZE] = {0};
+    node_set_key_count(node, 0);
+
+    assert(node_get_size(node) == NODE_HEADER_SIZE);
+}
+
+static void test_build_leaf(void) {
+    uint8_t node[BTREE_PAGE_SIZE] = {0};
+    node_set_type(node, NODE_LEAF);
+    node_set_key_count(node, 2);
+
+    node_set_entry(node, 0, 0, str("a"), str("1"));
+    node_set_entry(node, 1, 0, str("bb"), str("22"));
+
+    assert(node_get_ptr(node, 0) == 0);
+    assert(node_get_ptr(node, 1) == 0);
+    assert(slice_eq(node_get_key(node, 0), str("a")));
+    assert(slice_eq(node_get_val(node, 0), str("1")));
+    assert(slice_eq(node_get_key(node, 1), str("bb")));
+    assert(slice_eq(node_get_val(node, 1), str("22")));
+}
+
+static void test_build_internal(void) {
+    uint8_t node[BTREE_PAGE_SIZE] = {0};
+    node_set_type(node, NODE_INTERNAL);
+    node_set_key_count(node, 2);
+
+    node_set_entry(node, 0, 5, str(""), (slice){0});
+    node_set_entry(node, 1, 9, str("f"), (slice){0});
+
+    assert(node_get_ptr(node, 0) == 5);
+    assert(node_get_ptr(node, 1) == 9);
+    assert(slice_eq(node_get_key(node, 0), str("")));
+    assert(slice_eq(node_get_key(node, 1), str("f")));
+    assert(node_get_val(node, 0).len == 0);
+    assert(node_get_val(node, 1).len == 0);
+}
+
+static void test_built_node_size(void) {
+    uint8_t node[BTREE_PAGE_SIZE] = {0};
+    node_set_key_count(node, 2);
+
+    node_set_entry(node, 0, 0, str("a"), str("1"));
+    node_set_entry(node, 1, 0, str("bb"), str("22"));
+
+    assert(node_get_size(node) == NODE_HEADER_SIZE
+                                + 2 * (NODE_POINTER_SIZE + NODE_OFFSET_SIZE)
+                                + (NODE_KV_SIZES_SIZE + 1 + 1)
+                                + (NODE_KV_SIZES_SIZE + 2 + 2));
+}
+
 int main(void) {
     test_set_get_type();
     test_set_get_key_count();
@@ -194,6 +246,11 @@ int main(void) {
     test_set_kv_sets_next_offset();
     test_kv_position();
     test_set_get_empty_val();
+
+    test_empty_node_size();
+    test_build_leaf();
+    test_build_internal();
+    test_built_node_size();
 
     printf("ok\n");
     return 0;
