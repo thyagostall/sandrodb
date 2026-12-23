@@ -13,6 +13,10 @@ static void insert_into(btree *tree, uint8_t *new, const uint8_t *node, slice ke
 static uint16_t store_split(btree *tree, uint64_t old_id, const uint8_t *node,
                             uint8_t pieces[3][BTREE_PAGE_SIZE], child_ref *children);
 static uint64_t store_root(btree *tree, const child_ref *children, uint16_t count);
+static bool delete_from(btree *tree, uint8_t *new, const uint8_t *node, slice key);
+static void store_merged(btree *tree, uint8_t *new, const uint8_t *node, uint16_t index,
+                         const uint8_t *left, const uint8_t *right);
+static void shrink_root(btree *tree);
 static bool fits_merged(const uint8_t *a, const uint8_t *b);
 
 void btree_init(btree *tree, pager *pager) {
@@ -64,6 +68,26 @@ int btree_insert(btree *tree, slice key, slice val) {
     uint16_t count = store_split(tree, tree->root, new, pieces, children);
 
     tree->root = count == 1 ? children[0].id : store_root(tree, children, count);
+    return BTREE_OK;
+}
+
+int btree_delete(btree *tree, slice key) {
+    if (!key_is_valid(key)) {
+        return BTREE_KEY_INVALID;
+    }
+
+    uint8_t new[2 * BTREE_PAGE_SIZE] = {0};
+
+    if (!delete_from(tree, new, pager_get(tree->pager, tree->root), key)) {
+        return BTREE_NOT_FOUND;
+    }
+
+    uint8_t pieces[3][BTREE_PAGE_SIZE] = {{0}};
+    child_ref children[3];
+    uint16_t count = store_split(tree, tree->root, new, pieces, children);
+
+    tree->root = count == 1 ? children[0].id : store_root(tree, children, count);
+    shrink_root(tree);
     return BTREE_OK;
 }
 
@@ -157,6 +181,80 @@ static uint64_t store_root(btree *tree, const child_ref *children, uint16_t coun
     }
 
     return pager_new(tree->pager, root);
+}
+
+static bool delete_from(btree *tree, uint8_t *new, const uint8_t *node, slice key) {
+    if (node_get_type(node) == NODE_LEAF) {
+        position p = node_find_position(node, key);
+
+        if (!p.found) {
+            return false;
+        }
+
+        leaf_delete(new, node, p.index);
+        return true;
+    }
+
+    uint16_t child_index = find_child(node, key);
+    uint64_t child_id = node_get_ptr(node, child_index);
+
+    uint8_t child[2 * BTREE_PAGE_SIZE] = {0};
+
+    if (!delete_from(tree, child, pager_get(tree->pager, child_id), key)) {
+        return false;
+    }
+
+    merge m = should_merge(tree, node, child_index, child);
+
+    if (m.side == -1) {
+        store_merged(tree, new, node, (uint16_t)(child_index - 1), m.sibling, child);
+        return true;
+    }
+
+    if (m.side == +1) {
+        store_merged(tree, new, node, child_index, child, m.sibling);
+        return true;
+    }
+
+    if (node_get_key_count(child) == 0) {
+        assert(node_get_key_count(node) == 1 && child_index == 0);
+
+        pager_free(tree->pager, child_id);
+        node_set_type(new, NODE_INTERNAL);
+        node_set_key_count(new, 0);
+        return true;
+    }
+
+    uint8_t pieces[3][BTREE_PAGE_SIZE] = {{0}};
+    child_ref children[3];
+    uint16_t count = store_split(tree, child_id, child, pieces, children);
+
+    node_replace_children(new, node, child_index, 1, children, count);
+    return true;
+}
+
+static void store_merged(btree *tree, uint8_t *new, const uint8_t *node, uint16_t index,
+                         const uint8_t *left, const uint8_t *right) {
+    uint8_t merged[BTREE_PAGE_SIZE] = {0};
+    node_merge(merged, left, right);
+
+    pager_free(tree->pager, node_get_ptr(node, index));
+    pager_free(tree->pager, node_get_ptr(node, (uint16_t)(index + 1)));
+
+    child_ref child = {.id = pager_new(tree->pager, merged), .key = node_get_key(merged, 0)};
+    node_replace_children(new, node, index, 2, &child, 1);
+}
+
+static void shrink_root(btree *tree) {
+    const uint8_t *root = pager_get(tree->pager, tree->root);
+
+    while (node_get_type(root) == NODE_INTERNAL && node_get_key_count(root) == 1) {
+        uint64_t child_id = node_get_ptr(root, 0);
+
+        pager_free(tree->pager, tree->root);
+        tree->root = child_id;
+        root = pager_get(tree->pager, child_id);
+    }
 }
 
 static bool fits_merged(const uint8_t *a, const uint8_t *b) {
