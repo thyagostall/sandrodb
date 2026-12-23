@@ -6,13 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static slice str(const char *s) {
-    return (slice){.data = (const uint8_t *)s, .len = (uint16_t)strlen(s)};
-}
-
-static int slice_eq(slice a, slice b) {
-    return a.len == b.len && memcmp(a.data, b.data, a.len) == 0;
-}
+#include "helpers.h"
 
 static void test_set_get_type(void) {
     uint8_t node[BTREE_PAGE_SIZE] = {0};
@@ -126,8 +120,8 @@ static void test_set_get_kv(void) {
 
     node_set_kv(node, 0, str("k1"), str("hello"));
 
-    assert(slice_eq(node_get_key(node, 0), str("k1")));
-    assert(slice_eq(node_get_val(node, 0), str("hello")));
+    assert(slice_compare(node_get_key(node, 0), str("k1")) == 0);
+    assert(slice_compare(node_get_val(node, 0), str("hello")) == 0);
 }
 
 static void test_set_get_kvs_in_sequence(void) {
@@ -137,10 +131,10 @@ static void test_set_get_kvs_in_sequence(void) {
     node_set_kv(node, 0, str("a"), str("1"));
     node_set_kv(node, 1, str("bb"), str("22"));
 
-    assert(slice_eq(node_get_key(node, 0), str("a")));
-    assert(slice_eq(node_get_val(node, 0), str("1")));
-    assert(slice_eq(node_get_key(node, 1), str("bb")));
-    assert(slice_eq(node_get_val(node, 1), str("22")));
+    assert(slice_compare(node_get_key(node, 0), str("a")) == 0);
+    assert(slice_compare(node_get_val(node, 0), str("1")) == 0);
+    assert(slice_compare(node_get_key(node, 1), str("bb")) == 0);
+    assert(slice_compare(node_get_val(node, 1), str("22")) == 0);
 }
 
 static void test_set_kv_sets_next_offset(void) {
@@ -172,7 +166,7 @@ static void test_set_get_empty_val(void) {
 
     node_set_kv(node, 0, str("k"), (slice){0});
 
-    assert(slice_eq(node_get_key(node, 0), str("k")));
+    assert(slice_compare(node_get_key(node, 0), str("k")) == 0);
     assert(node_get_val(node, 0).len == 0);
 }
 
@@ -193,10 +187,10 @@ static void test_build_leaf(void) {
 
     assert(node_get_ptr(node, 0) == 0);
     assert(node_get_ptr(node, 1) == 0);
-    assert(slice_eq(node_get_key(node, 0), str("a")));
-    assert(slice_eq(node_get_val(node, 0), str("1")));
-    assert(slice_eq(node_get_key(node, 1), str("bb")));
-    assert(slice_eq(node_get_val(node, 1), str("22")));
+    assert(slice_compare(node_get_key(node, 0), str("a")) == 0);
+    assert(slice_compare(node_get_val(node, 0), str("1")) == 0);
+    assert(slice_compare(node_get_key(node, 1), str("bb")) == 0);
+    assert(slice_compare(node_get_val(node, 1), str("22")) == 0);
 }
 
 static void test_build_internal(void) {
@@ -209,8 +203,8 @@ static void test_build_internal(void) {
 
     assert(node_get_ptr(node, 0) == 5);
     assert(node_get_ptr(node, 1) == 9);
-    assert(slice_eq(node_get_key(node, 0), str("")));
-    assert(slice_eq(node_get_key(node, 1), str("f")));
+    assert(slice_compare(node_get_key(node, 0), str("")) == 0);
+    assert(slice_compare(node_get_key(node, 1), str("f")) == 0);
     assert(node_get_val(node, 0).len == 0);
     assert(node_get_val(node, 1).len == 0);
 }
@@ -259,13 +253,13 @@ static void test_copy_entries_after_existing(void) {
 
     node_copy_entries(new, 1, old, 1, 2);
 
-    assert(slice_eq(node_get_key(new, 0), str("x")));
+    assert(slice_compare(node_get_key(new, 0), str("x")) == 0);
     assert(node_get_ptr(new, 1) == 2);
-    assert(slice_eq(node_get_key(new, 1), str("b")));
-    assert(slice_eq(node_get_val(new, 1), str("22")));
+    assert(slice_compare(node_get_key(new, 1), str("b")) == 0);
+    assert(slice_compare(node_get_val(new, 1), str("22")) == 0);
     assert(node_get_ptr(new, 2) == 3);
-    assert(slice_eq(node_get_key(new, 2), str("c")));
-    assert(slice_eq(node_get_val(new, 2), str("333")));
+    assert(slice_compare(node_get_key(new, 2), str("c")) == 0);
+    assert(slice_compare(node_get_val(new, 2), str("333")) == 0);
 }
 
 static void test_copy_zero_entries(void) {
@@ -280,8 +274,8 @@ static void test_copy_zero_entries(void) {
 }
 
 static void assert_entry(const uint8_t *node, uint16_t i, const char *key, const char *val) {
-    assert(slice_eq(node_get_key(node, i), str(key)));
-    assert(slice_eq(node_get_val(node, i), str(val)));
+    assert(slice_compare(node_get_key(node, i), str(key)) == 0);
+    assert(slice_compare(node_get_val(node, i), str(val)) == 0);
 }
 
 static void test_leaf_insert_at_start(void) {
@@ -423,8 +417,8 @@ static void test_split_in_two(void) {
     assert(node_get_type(out[0]) == NODE_LEAF);
     assert(node_get_type(out[1]) == NODE_LEAF);
     assert(node_get_key_count(out[0]) + node_get_key_count(out[1]) == 3);
-    assert(slice_eq(node_get_key(out[0], 0), str("a")));
-    assert(slice_eq(node_get_key(out[1], node_get_key_count(out[1]) - 1), str("c")));
+    assert(slice_compare(node_get_key(out[0], 0), str("a")) == 0);
+    assert(slice_compare(node_get_key(out[1], node_get_key_count(out[1]) - 1), str("c")) == 0);
 }
 
 static void test_split_in_three(void) {
@@ -442,9 +436,9 @@ static void test_split_in_three(void) {
     assert_fits_in_page(out[0]);
     assert_fits_in_page(out[1]);
     assert_fits_in_page(out[2]);
-    assert(slice_eq(node_get_key(out[0], 0), str("a")));
-    assert(slice_eq(node_get_key(out[1], 0), str("b")));
-    assert(slice_eq(node_get_key(out[2], 0), str("c")));
+    assert(slice_compare(node_get_key(out[0], 0), str("a")) == 0);
+    assert(slice_compare(node_get_key(out[1], 0), str("b")) == 0);
+    assert(slice_compare(node_get_key(out[2], 0), str("c")) == 0);
 }
 
 static void build_internal_node(uint8_t *node) {
@@ -458,7 +452,7 @@ static void build_internal_node(uint8_t *node) {
 
 static void assert_child(const uint8_t *node, uint16_t i, uint64_t id, const char *key) {
     assert(node_get_ptr(node, i) == id);
-    assert(slice_eq(node_get_key(node, i), str(key)));
+    assert(slice_compare(node_get_key(node, i), str(key)) == 0);
     assert(node_get_val(node, i).len == 0);
 }
 

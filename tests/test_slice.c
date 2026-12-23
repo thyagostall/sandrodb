@@ -3,11 +3,8 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <string.h>
 
-static slice str(const char *s) {
-    return (slice){.data = (const uint8_t *)s, .len = (uint16_t)strlen(s)};
-}
+#include "helpers.h"
 
 static void test_compare_equal(void) {
     assert(slice_compare(str("abc"), str("abc")) == 0);

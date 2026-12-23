@@ -4,14 +4,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <string.h>
 
+#include "helpers.h"
 #include "node.h"
 #include "pager_memory.h"
-
-static slice str(const char *s) {
-    return (slice){.data = (const uint8_t *)s, .len = (uint16_t)strlen(s)};
-}
 
 static bool lookup(btree *tree, slice key, slice *val) {
     const uint8_t *node = pager_get(tree->pager, tree->root);
