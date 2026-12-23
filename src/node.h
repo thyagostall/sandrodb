@@ -68,6 +68,8 @@ void leaf_delete(uint8_t *new, const uint8_t *old, uint16_t i);
 void node_replace_child(uint8_t *new, const uint8_t *old, uint16_t child_index,
                         const child_ref *children, uint16_t count);
 
+void node_merge(uint8_t *new, const uint8_t *left, const uint8_t *right);
+
 position node_find_position(const uint8_t *node, slice key);
 
 uint16_t node_split(const uint8_t *old, uint8_t out[3][BTREE_PAGE_SIZE]);

@@ -122,6 +122,21 @@ void node_replace_child(uint8_t *new, const uint8_t *old, uint16_t child_index,
     node_copy_entries(new, (uint16_t)(child_index + count), old, after, after_count);
 }
 
+void node_merge(uint8_t *new, const uint8_t *left, const uint8_t *right) {
+    uint16_t left_count = node_get_key_count(left);
+    uint16_t right_count = node_get_key_count(right);
+
+    assert(node_get_type(left) == node_get_type(right));
+
+    node_set_type(new, node_get_type(left));
+    node_set_key_count(new, (uint16_t)(left_count + right_count));
+
+    node_copy_entries(new, 0, left, 0, left_count);
+    node_copy_entries(new, left_count, right, 0, right_count);
+
+    assert(node_get_size(new) <= BTREE_PAGE_SIZE);
+}
+
 position node_find_position(const uint8_t *node, slice key) {
     uint16_t count = node_get_key_count(node);
 
