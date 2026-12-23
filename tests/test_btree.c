@@ -59,7 +59,7 @@ static void test_first_insert(void) {
     memory_pager_init(&mem);
     btree_init(&tree, &mem.base);
 
-    btree_insert(&tree, str("a"), str("1"));
+    assert(btree_insert(&tree, str("a"), str("1")) == BTREE_OK);
 
     assert(node_get_key_count(pager_get(tree.pager, tree.root)) == 2);
     assert_get(&tree, "a", "1");
@@ -73,9 +73,9 @@ static void test_insert_several(void) {
     memory_pager_init(&mem);
     btree_init(&tree, &mem.base);
 
-    btree_insert(&tree, str("b"), str("2"));
-    btree_insert(&tree, str("a"), str("1"));
-    btree_insert(&tree, str("c"), str("3"));
+    assert(btree_insert(&tree, str("b"), str("2")) == BTREE_OK);
+    assert(btree_insert(&tree, str("a"), str("1")) == BTREE_OK);
+    assert(btree_insert(&tree, str("c"), str("3")) == BTREE_OK);
 
     assert_get(&tree, "a", "1");
     assert_get(&tree, "b", "2");
@@ -90,8 +90,8 @@ static void test_insert_existing_key_updates(void) {
     memory_pager_init(&mem);
     btree_init(&tree, &mem.base);
 
-    btree_insert(&tree, str("a"), str("1"));
-    btree_insert(&tree, str("a"), str("updated"));
+    assert(btree_insert(&tree, str("a"), str("1")) == BTREE_OK);
+    assert(btree_insert(&tree, str("a"), str("updated")) == BTREE_OK);
 
     assert_get(&tree, "a", "updated");
     assert(node_get_key_count(pager_get(tree.pager, tree.root)) == 2);
@@ -106,7 +106,7 @@ static void test_missing_key(void) {
     memory_pager_init(&mem);
     btree_init(&tree, &mem.base);
 
-    btree_insert(&tree, str("b"), str("2"));
+    assert(btree_insert(&tree, str("b"), str("2")) == BTREE_OK);
 
     assert(btree_get(&tree, str("a"), &found) == BTREE_NOT_FOUND);
     assert(btree_get(&tree, str("c"), &found) == BTREE_NOT_FOUND);
@@ -170,7 +170,7 @@ static void test_many_inserts_grow_the_tree(void) {
     for (int i = 0; i < 2000; i++) {
         snprintf(key, sizeof key, "key%05d", i);
         snprintf(val, sizeof val, "val%05d", i);
-        btree_insert(&tree, str(key), str(val));
+        assert(btree_insert(&tree, str(key), str(val)) == BTREE_OK);
     }
 
     assert(node_get_type(pager_get(tree.pager, tree.root)) == NODE_INTERNAL);
@@ -195,7 +195,7 @@ static void test_large_values(void) {
 
     for (int i = 0; i < 20; i++) {
         snprintf(key, sizeof key, "big%02d", i);
-        btree_insert(&tree, str(key), (slice){big, BTREE_MAX_VAL_SIZE});
+        assert(btree_insert(&tree, str(key), (slice){big, BTREE_MAX_VAL_SIZE}) == BTREE_OK);
     }
 
     for (int i = 0; i < 20; i++) {
