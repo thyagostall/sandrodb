@@ -44,6 +44,7 @@ static void test_find_position_empty_node(void);
 static void test_split_not_needed(void);
 static void test_split_in_two(void);
 static void test_split_in_three(void);
+static void test_split_with_heavy_left_half(void);
 static void test_replace_child_with_one(void);
 static void test_replace_child_with_two(void);
 static void test_replace_child_with_three(void);
@@ -108,6 +109,7 @@ int main(void) {
     test_split_not_needed();
     test_split_in_two();
     test_split_in_three();
+    test_split_with_heavy_left_half();
 
     test_replace_child_with_one();
     test_replace_child_with_two();
@@ -567,6 +569,25 @@ static void test_split_in_three(void) {
     assert(slice_compare(node_get_key(out[0], 0), str("a")) == 0);
     assert(slice_compare(node_get_key(out[1], 0), str("b")) == 0);
     assert(slice_compare(node_get_key(out[2], 0), str("c")) == 0);
+}
+
+static void test_split_with_heavy_left_half(void) {
+    uint8_t old[2 * BTREE_PAGE_SIZE] = {0};
+    uint8_t out[3][BTREE_PAGE_SIZE];
+
+    node_set_type(old, NODE_LEAF);
+    node_set_key_count(old, 4);
+    node_set_entry(old, 0, 0, str("a"), val_of_size(3000));
+    node_set_entry(old, 1, 0, str("b"), val_of_size(3000));
+    node_set_entry(old, 2, 0, str("c"), val_of_size(1));
+    node_set_entry(old, 3, 0, str("d"), val_of_size(1));
+
+    uint16_t count = node_split(old, out);
+
+    assert(count == 2);
+    assert(node_get_key_count(out[0]) == 1);
+    assert(node_get_key_count(out[1]) == 3);
+    assert(slice_compare(node_get_key(out[1], 0), str("b")) == 0);
 }
 
 static void test_replace_child_with_one(void) {
