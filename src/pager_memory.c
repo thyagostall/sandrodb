@@ -33,6 +33,18 @@ void memory_pager_destroy(memory_pager *m) {
     free(m->pages);
 }
 
+uint64_t memory_pager_live_pages(const memory_pager *m) {
+    uint64_t live = 0;
+
+    for (uint64_t id = 1; id < m->next_id; id++) {
+        if (m->pages[id] != NULL) {
+            live++;
+        }
+    }
+
+    return live;
+}
+
 static uint64_t memory_new(pager *p, const uint8_t *node) {
     memory_pager *m = (memory_pager *)p;
 

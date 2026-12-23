@@ -14,5 +14,6 @@ typedef struct {
 
 void memory_pager_init(memory_pager *m);
 void memory_pager_destroy(memory_pager *m);
+uint64_t memory_pager_live_pages(const memory_pager *m);
 
 #endif
