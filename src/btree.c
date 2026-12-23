@@ -10,6 +10,7 @@ static bool key_is_valid(slice key);
 static bool val_is_valid(slice val);
 static uint16_t find_child(const uint8_t *node, slice key);
 static void insert_into(btree *tree, uint8_t *new, const uint8_t *node, slice key, slice val);
+static void store_new_root(btree *tree, const uint8_t *new);
 static uint16_t store_split(btree *tree, uint64_t old_id, const uint8_t *node,
                             uint8_t pieces[3][BTREE_PAGE_SIZE], child_ref *children);
 static uint64_t store_root(btree *tree, const child_ref *children, uint16_t count);
@@ -63,11 +64,7 @@ int btree_insert(btree *tree, slice key, slice val) {
     uint8_t new[2 * BTREE_PAGE_SIZE] = {0};
     insert_into(tree, new, pager_get(tree->pager, tree->root), key, val);
 
-    uint8_t pieces[3][BTREE_PAGE_SIZE] = {{0}};
-    child_ref children[3];
-    uint16_t count = store_split(tree, tree->root, new, pieces, children);
-
-    tree->root = count == 1 ? children[0].id : store_root(tree, children, count);
+    store_new_root(tree, new);
     return BTREE_OK;
 }
 
@@ -82,11 +79,7 @@ int btree_delete(btree *tree, slice key) {
         return BTREE_NOT_FOUND;
     }
 
-    uint8_t pieces[3][BTREE_PAGE_SIZE] = {{0}};
-    child_ref children[3];
-    uint16_t count = store_split(tree, tree->root, new, pieces, children);
-
-    tree->root = count == 1 ? children[0].id : store_root(tree, children, count);
+    store_new_root(tree, new);
     shrink_root(tree);
     return BTREE_OK;
 }
@@ -154,6 +147,14 @@ static void insert_into(btree *tree, uint8_t *new, const uint8_t *node, slice ke
     uint16_t count = store_split(tree, child_id, child, pieces, children);
 
     node_replace_children(new, node, child_index, 1, children, count);
+}
+
+static void store_new_root(btree *tree, const uint8_t *new) {
+    uint8_t pieces[3][BTREE_PAGE_SIZE] = {{0}};
+    child_ref children[3];
+    uint16_t count = store_split(tree, tree->root, new, pieces, children);
+
+    tree->root = count == 1 ? children[0].id : store_root(tree, children, count);
 }
 
 static uint16_t store_split(btree *tree, uint64_t old_id, const uint8_t *node,
