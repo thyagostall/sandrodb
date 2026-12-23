@@ -227,6 +227,57 @@ static void test_built_node_size(void) {
                                 + (NODE_KV_SIZES_SIZE + 2 + 2));
 }
 
+static void build_old_node(uint8_t *old) {
+    node_set_type(old, NODE_LEAF);
+    node_set_key_count(old, 3);
+
+    node_set_entry(old, 0, 1, str("a"), str("1"));
+    node_set_entry(old, 1, 2, str("b"), str("22"));
+    node_set_entry(old, 2, 3, str("c"), str("333"));
+}
+
+static void test_copy_entries_into_empty_node(void) {
+    uint8_t old[BTREE_PAGE_SIZE] = {0};
+    uint8_t new[BTREE_PAGE_SIZE] = {0};
+    build_old_node(old);
+    node_set_type(new, NODE_LEAF);
+    node_set_key_count(new, 3);
+
+    node_copy_entries(new, 0, old, 0, 3);
+
+    assert(node_get_size(new) == node_get_size(old));
+    assert(memcmp(new, old, node_get_size(old)) == 0);
+}
+
+static void test_copy_entries_after_existing(void) {
+    uint8_t old[BTREE_PAGE_SIZE] = {0};
+    uint8_t new[BTREE_PAGE_SIZE] = {0};
+    build_old_node(old);
+    node_set_key_count(new, 3);
+    node_set_entry(new, 0, 9, str("x"), str("xxxx"));
+
+    node_copy_entries(new, 1, old, 1, 2);
+
+    assert(slice_eq(node_get_key(new, 0), str("x")));
+    assert(node_get_ptr(new, 1) == 2);
+    assert(slice_eq(node_get_key(new, 1), str("b")));
+    assert(slice_eq(node_get_val(new, 1), str("22")));
+    assert(node_get_ptr(new, 2) == 3);
+    assert(slice_eq(node_get_key(new, 2), str("c")));
+    assert(slice_eq(node_get_val(new, 2), str("333")));
+}
+
+static void test_copy_zero_entries(void) {
+    uint8_t old[BTREE_PAGE_SIZE] = {0};
+    uint8_t new[BTREE_PAGE_SIZE] = {0};
+    uint8_t untouched[BTREE_PAGE_SIZE] = {0};
+    build_old_node(old);
+
+    node_copy_entries(new, 0, old, 0, 0);
+
+    assert(memcmp(new, untouched, BTREE_PAGE_SIZE) == 0);
+}
+
 int main(void) {
     test_set_get_type();
     test_set_get_key_count();
@@ -251,6 +302,10 @@ int main(void) {
     test_build_leaf();
     test_build_internal();
     test_built_node_size();
+
+    test_copy_entries_into_empty_node();
+    test_copy_entries_after_existing();
+    test_copy_zero_entries();
 
     printf("ok\n");
     return 0;

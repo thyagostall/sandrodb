@@ -126,4 +126,13 @@ static inline uint16_t node_get_size(const uint8_t *node) {
     return (uint16_t)node_kv_pos(node, node_get_key_count(node));
 }
 
+static inline void node_copy_entries(uint8_t *new, uint16_t dst, const uint8_t *old, uint16_t src, uint16_t n) {
+    for (uint16_t i = 0; i < n; i++) {
+        uint16_t from = (uint16_t)(src + i);
+        uint16_t to = (uint16_t)(dst + i);
+
+        node_set_entry(new, to, node_get_ptr(old, from), node_get_key(old, from), node_get_val(old, from));
+    }
+}
+
 #endif
