@@ -1,10 +1,10 @@
+#include "node.h"
+
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-
-#include "node.h"
 
 static slice str(const char *s) {
     return (slice){.data = (const uint8_t *)s, .len = (uint16_t)strlen(s)};

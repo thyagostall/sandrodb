@@ -1,8 +1,8 @@
+#include "bytes.h"
+
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
-
-#include "bytes.h"
 
 static void test_encode_little_endian_u16(void) {
     uint8_t buf[2];

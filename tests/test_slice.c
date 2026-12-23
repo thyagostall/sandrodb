@@ -1,9 +1,9 @@
+#include "slice.h"
+
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-
-#include "slice.h"
 
 static slice str(const char *s) {
     return (slice){.data = (const uint8_t *)s, .len = (uint16_t)strlen(s)};
