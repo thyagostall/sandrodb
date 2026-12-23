@@ -1,0 +1,89 @@
+#include "btree.h"
+
+#include <assert.h>
+
+#include "node.h"
+
+static void insert_into(btree *tree, uint8_t *new, const uint8_t *node, slice key, slice val);
+static uint16_t store_split(btree *tree, uint64_t old_id, const uint8_t *node,
+                            uint8_t pieces[3][BTREE_PAGE_SIZE], child_ref *children);
+static uint64_t store_root(btree *tree, const child_ref *children, uint16_t count);
+
+void btree_init(btree *tree, pager *pager) {
+    uint8_t leaf[BTREE_PAGE_SIZE] = {0};
+
+    node_set_type(leaf, NODE_LEAF);
+    node_set_key_count(leaf, 1);
+    node_set_entry(leaf, 0, 0, (slice){0}, (slice){0});
+
+    tree->pager = pager;
+    tree->root = pager_new(pager, leaf);
+}
+
+void btree_insert(btree *tree, slice key, slice val) {
+    assert(key.len > 0 && key.len <= BTREE_MAX_KEY_SIZE);
+    assert(val.len <= BTREE_MAX_VAL_SIZE);
+
+    uint8_t new[2 * BTREE_PAGE_SIZE] = {0};
+    insert_into(tree, new, pager_get(tree->pager, tree->root), key, val);
+
+    uint8_t pieces[3][BTREE_PAGE_SIZE] = {{0}};
+    child_ref children[3];
+    uint16_t count = store_split(tree, tree->root, new, pieces, children);
+
+    tree->root = count == 1 ? children[0].id : store_root(tree, children, count);
+}
+
+static void insert_into(btree *tree, uint8_t *new, const uint8_t *node, slice key, slice val) {
+    position p = node_find_position(node, key);
+
+    if (node_get_type(node) == NODE_LEAF) {
+        if (p.found) {
+            leaf_update(new, node, p.index, key, val);
+        } else {
+            leaf_insert(new, node, p.index, key, val);
+        }
+
+        return;
+    }
+
+    assert(p.found || p.index > 0);
+    uint16_t child_index = p.found ? p.index : (uint16_t)(p.index - 1);
+    uint64_t child_id = node_get_ptr(node, child_index);
+
+    uint8_t child[2 * BTREE_PAGE_SIZE] = {0};
+    insert_into(tree, child, pager_get(tree->pager, child_id), key, val);
+
+    uint8_t pieces[3][BTREE_PAGE_SIZE] = {{0}};
+    child_ref children[3];
+    uint16_t count = store_split(tree, child_id, child, pieces, children);
+
+    node_replace_child(new, node, child_index, children, count);
+}
+
+static uint16_t store_split(btree *tree, uint64_t old_id, const uint8_t *node,
+                            uint8_t pieces[3][BTREE_PAGE_SIZE], child_ref *children) {
+    uint16_t count = node_split(node, pieces);
+
+    pager_free(tree->pager, old_id);
+
+    for (uint16_t k = 0; k < count; k++) {
+        children[k].id = pager_new(tree->pager, pieces[k]);
+        children[k].key = node_get_key(pieces[k], 0);
+    }
+
+    return count;
+}
+
+static uint64_t store_root(btree *tree, const child_ref *children, uint16_t count) {
+    uint8_t root[BTREE_PAGE_SIZE] = {0};
+
+    node_set_type(root, NODE_INTERNAL);
+    node_set_key_count(root, count);
+
+    for (uint16_t k = 0; k < count; k++) {
+        node_set_entry(root, k, children[k].id, children[k].key, (slice){0});
+    }
+
+    return pager_new(tree->pager, root);
+}
