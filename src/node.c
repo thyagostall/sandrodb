@@ -4,109 +4,67 @@
 
 #include "bytes.h"
 
-uint16_t node_get_type(const uint8_t *node) {
-    return get_u16(node + NODE_TYPE_POS);
-}
+static uint16_t find_split_point(const uint8_t *node, uint16_t from, uint16_t to);
+static void build_from_range(uint8_t *new, const uint8_t *old, uint16_t from, uint16_t to);
+static uint16_t range_size(const uint8_t *node, uint16_t from, uint16_t to);
+static int node_kv_pos(const uint8_t *node, uint16_t i);
+static int node_offset_pos(const uint8_t *node, uint16_t i);
 
-void node_set_type(uint8_t *node, uint16_t type) {
-    set_u16(node + NODE_TYPE_POS, type);
-}
+uint16_t node_split(const uint8_t *old, uint8_t out[3][BTREE_PAGE_SIZE]) {
+    uint16_t count = node_get_key_count(old);
 
-uint16_t node_get_key_count(const uint8_t *node) {
-    return get_u16(node + NODE_KEY_COUNT_POS);
-}
-
-void node_set_key_count(uint8_t *node, uint16_t count) {
-    set_u16(node + NODE_KEY_COUNT_POS, count);
-}
-
-uint64_t node_get_ptr(const uint8_t *node, uint16_t i) {
-    assert(i < node_get_key_count(node));
-
-    return get_u64(node + NODE_HEADER_SIZE + NODE_POINTER_SIZE * i);
-}
-
-void node_set_ptr(uint8_t *node, uint16_t i, uint64_t page) {
-    assert(i < node_get_key_count(node));
-
-    set_u64(node + NODE_HEADER_SIZE + NODE_POINTER_SIZE * i, page);
-}
-
-static int node_offset_pos(const uint8_t *node, uint16_t i) {
-    assert(1 <= i && i <= node_get_key_count(node));
-
-    return NODE_HEADER_SIZE
-         + NODE_POINTER_SIZE * node_get_key_count(node)
-         + NODE_OFFSET_SIZE * (i - 1);
-}
-
-uint16_t node_get_offset(const uint8_t *node, uint16_t i) {
-    if (i == 0) {
-        return 0;
+    if (range_size(old, 0, count) <= BTREE_PAGE_SIZE) {
+        build_from_range(out[0], old, 0, count);
+        return 1;
     }
 
-    return get_u16(node + node_offset_pos(node, i));
-}
+    uint16_t right_start = find_split_point(old, 0, count);
 
-void node_set_offset(uint8_t *node, uint16_t i, uint16_t offset) {
-    set_u16(node + node_offset_pos(node, i), offset);
-}
-
-static int node_kv_pos(const uint8_t *node, uint16_t i) {
-    return NODE_HEADER_SIZE
-         + (NODE_POINTER_SIZE + NODE_OFFSET_SIZE) * node_get_key_count(node)
-         + node_get_offset(node, i);
-}
-
-slice node_get_key(const uint8_t *node, uint16_t i) {
-    assert(i < node_get_key_count(node));
-
-    const uint8_t *kv = node + node_kv_pos(node, i);
-    uint16_t key_len = get_u16(kv + NODE_KV_KEY_LEN_POS);
-
-    return (slice){.data = kv + NODE_KV_SIZES_SIZE, .len = key_len};
-}
-
-slice node_get_val(const uint8_t *node, uint16_t i) {
-    assert(i < node_get_key_count(node));
-
-    const uint8_t *kv = node + node_kv_pos(node, i);
-    uint16_t key_len = get_u16(kv + NODE_KV_KEY_LEN_POS);
-    uint16_t val_len = get_u16(kv + NODE_KV_VAL_LEN_POS);
-
-    return (slice){.data = kv + NODE_KV_SIZES_SIZE + key_len, .len = val_len};
-}
-
-void node_set_kv(uint8_t *node, uint16_t i, slice key, slice val) {
-    assert(i < node_get_key_count(node));
-
-    uint8_t *kv = node + node_kv_pos(node, i);
-
-    set_u16(kv + NODE_KV_KEY_LEN_POS, key.len);
-    set_u16(kv + NODE_KV_VAL_LEN_POS, val.len);
-    set_bytes(kv + NODE_KV_SIZES_SIZE, key);
-    set_bytes(kv + NODE_KV_SIZES_SIZE + key.len, val);
-
-    uint16_t kv_size = (uint16_t)(NODE_KV_SIZES_SIZE + key.len + val.len);
-    node_set_offset(node, i + 1, (uint16_t)(node_get_offset(node, i) + kv_size));
-}
-
-void node_set_entry(uint8_t *node, uint16_t i, uint64_t ptr, slice key, slice val) {
-    node_set_ptr(node, i, ptr);
-    node_set_kv(node, i, key, val);
-}
-
-uint16_t node_get_size(const uint8_t *node) {
-    return (uint16_t)node_kv_pos(node, node_get_key_count(node));
-}
-
-void node_copy_entries(uint8_t *new, uint16_t dst, const uint8_t *old, uint16_t src, uint16_t n) {
-    for (uint16_t i = 0; i < n; i++) {
-        uint16_t from = (uint16_t)(src + i);
-        uint16_t to = (uint16_t)(dst + i);
-
-        node_set_entry(new, to, node_get_ptr(old, from), node_get_key(old, from), node_get_val(old, from));
+    if (range_size(old, 0, right_start) <= BTREE_PAGE_SIZE) {
+        build_from_range(out[0], old, 0, right_start);
+        build_from_range(out[1], old, right_start, count);
+        return 2;
     }
+
+    uint16_t middle_start = find_split_point(old, 0, right_start);
+
+    build_from_range(out[0], old, 0, middle_start);
+    build_from_range(out[1], old, middle_start, right_start);
+    build_from_range(out[2], old, right_start, count);
+    return 3;
+}
+
+static uint16_t find_split_point(const uint8_t *node, uint16_t from, uint16_t to) {
+    uint16_t split = (uint16_t)(from + (to - from) / 2);
+
+    while (range_size(node, from, split) > BTREE_PAGE_SIZE) {
+        split--;
+    }
+    assert(split > from);
+
+    while (range_size(node, split, to) > BTREE_PAGE_SIZE) {
+        split++;
+    }
+    assert(split < to);
+
+    return split;
+}
+
+static void build_from_range(uint8_t *new, const uint8_t *old, uint16_t from, uint16_t to) {
+    assert(range_size(old, from, to) <= BTREE_PAGE_SIZE);
+
+    uint16_t count = (uint16_t)(to - from);
+
+    node_set_type(new, node_get_type(old));
+    node_set_key_count(new, count);
+    node_copy_entries(new, 0, old, from, count);
+}
+
+static uint16_t range_size(const uint8_t *node, uint16_t from, uint16_t to) {
+    return (uint16_t)(NODE_HEADER_SIZE
+                      + (NODE_POINTER_SIZE + NODE_OFFSET_SIZE) * (to - from)
+                      + node_get_offset(node, to)
+                      - node_get_offset(node, from));
 }
 
 void leaf_insert(uint8_t *new, const uint8_t *old, uint16_t i, slice key, slice val) {
@@ -151,59 +109,107 @@ position node_find_position(const uint8_t *node, slice key) {
     return (position){.index = count, .found = false};
 }
 
-static uint16_t range_size(const uint8_t *node, uint16_t from, uint16_t to) {
-    return (uint16_t)(NODE_HEADER_SIZE
-                      + (NODE_POINTER_SIZE + NODE_OFFSET_SIZE) * (to - from)
-                      + node_get_offset(node, to)
-                      - node_get_offset(node, from));
+void node_copy_entries(uint8_t *new, uint16_t dst, const uint8_t *old, uint16_t src, uint16_t n) {
+    for (uint16_t i = 0; i < n; i++) {
+        uint16_t from = (uint16_t)(src + i);
+        uint16_t to = (uint16_t)(dst + i);
+
+        node_set_entry(new, to, node_get_ptr(old, from), node_get_key(old, from), node_get_val(old, from));
+    }
 }
 
-static uint16_t find_split_point(const uint8_t *node, uint16_t from, uint16_t to) {
-    uint16_t split = (uint16_t)(from + (to - from) / 2);
-
-    while (range_size(node, from, split) > BTREE_PAGE_SIZE) {
-        split--;
-    }
-    assert(split > from);
-
-    while (range_size(node, split, to) > BTREE_PAGE_SIZE) {
-        split++;
-    }
-    assert(split < to);
-
-    return split;
+void node_set_entry(uint8_t *node, uint16_t i, uint64_t ptr, slice key, slice val) {
+    node_set_ptr(node, i, ptr);
+    node_set_kv(node, i, key, val);
 }
 
-static void build_from_range(uint8_t *new, const uint8_t *old, uint16_t from, uint16_t to) {
-    assert(range_size(old, from, to) <= BTREE_PAGE_SIZE);
-
-    uint16_t count = (uint16_t)(to - from);
-
-    node_set_type(new, node_get_type(old));
-    node_set_key_count(new, count);
-    node_copy_entries(new, 0, old, from, count);
+uint16_t node_get_size(const uint8_t *node) {
+    return (uint16_t)node_kv_pos(node, node_get_key_count(node));
 }
 
-uint16_t node_split(const uint8_t *old, uint8_t out[3][BTREE_PAGE_SIZE]) {
-    uint16_t count = node_get_key_count(old);
+slice node_get_key(const uint8_t *node, uint16_t i) {
+    assert(i < node_get_key_count(node));
 
-    if (range_size(old, 0, count) <= BTREE_PAGE_SIZE) {
-        build_from_range(out[0], old, 0, count);
-        return 1;
+    const uint8_t *kv = node + node_kv_pos(node, i);
+    uint16_t key_len = get_u16(kv + NODE_KV_KEY_LEN_POS);
+
+    return (slice){.data = kv + NODE_KV_SIZES_SIZE, .len = key_len};
+}
+
+slice node_get_val(const uint8_t *node, uint16_t i) {
+    assert(i < node_get_key_count(node));
+
+    const uint8_t *kv = node + node_kv_pos(node, i);
+    uint16_t key_len = get_u16(kv + NODE_KV_KEY_LEN_POS);
+    uint16_t val_len = get_u16(kv + NODE_KV_VAL_LEN_POS);
+
+    return (slice){.data = kv + NODE_KV_SIZES_SIZE + key_len, .len = val_len};
+}
+
+void node_set_kv(uint8_t *node, uint16_t i, slice key, slice val) {
+    assert(i < node_get_key_count(node));
+
+    uint8_t *kv = node + node_kv_pos(node, i);
+
+    set_u16(kv + NODE_KV_KEY_LEN_POS, key.len);
+    set_u16(kv + NODE_KV_VAL_LEN_POS, val.len);
+    set_bytes(kv + NODE_KV_SIZES_SIZE, key);
+    set_bytes(kv + NODE_KV_SIZES_SIZE + key.len, val);
+
+    uint16_t kv_size = (uint16_t)(NODE_KV_SIZES_SIZE + key.len + val.len);
+    node_set_offset(node, i + 1, (uint16_t)(node_get_offset(node, i) + kv_size));
+}
+
+static int node_kv_pos(const uint8_t *node, uint16_t i) {
+    return NODE_HEADER_SIZE
+         + (NODE_POINTER_SIZE + NODE_OFFSET_SIZE) * node_get_key_count(node)
+         + node_get_offset(node, i);
+}
+
+uint16_t node_get_offset(const uint8_t *node, uint16_t i) {
+    if (i == 0) {
+        return 0;
     }
 
-    uint16_t right_start = find_split_point(old, 0, count);
+    return get_u16(node + node_offset_pos(node, i));
+}
 
-    if (range_size(old, 0, right_start) <= BTREE_PAGE_SIZE) {
-        build_from_range(out[0], old, 0, right_start);
-        build_from_range(out[1], old, right_start, count);
-        return 2;
-    }
+void node_set_offset(uint8_t *node, uint16_t i, uint16_t offset) {
+    set_u16(node + node_offset_pos(node, i), offset);
+}
 
-    uint16_t middle_start = find_split_point(old, 0, right_start);
+static int node_offset_pos(const uint8_t *node, uint16_t i) {
+    assert(1 <= i && i <= node_get_key_count(node));
 
-    build_from_range(out[0], old, 0, middle_start);
-    build_from_range(out[1], old, middle_start, right_start);
-    build_from_range(out[2], old, right_start, count);
-    return 3;
+    return NODE_HEADER_SIZE
+         + NODE_POINTER_SIZE * node_get_key_count(node)
+         + NODE_OFFSET_SIZE * (i - 1);
+}
+
+uint64_t node_get_ptr(const uint8_t *node, uint16_t i) {
+    assert(i < node_get_key_count(node));
+
+    return get_u64(node + NODE_HEADER_SIZE + NODE_POINTER_SIZE * i);
+}
+
+void node_set_ptr(uint8_t *node, uint16_t i, uint64_t page) {
+    assert(i < node_get_key_count(node));
+
+    set_u64(node + NODE_HEADER_SIZE + NODE_POINTER_SIZE * i, page);
+}
+
+uint16_t node_get_type(const uint8_t *node) {
+    return get_u16(node + NODE_TYPE_POS);
+}
+
+void node_set_type(uint8_t *node, uint16_t type) {
+    set_u16(node + NODE_TYPE_POS, type);
+}
+
+uint16_t node_get_key_count(const uint8_t *node) {
+    return get_u16(node + NODE_KEY_COUNT_POS);
+}
+
+void node_set_key_count(uint8_t *node, uint16_t count) {
+    set_u16(node + NODE_KEY_COUNT_POS, count);
 }
