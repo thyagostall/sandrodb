@@ -1,7 +1,6 @@
 #include "btree.h"
 
 #include <assert.h>
-#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -14,11 +13,11 @@ static void test_first_insert(void);
 static void test_insert_several(void);
 static void test_insert_existing_key_updates(void);
 static void test_missing_key(void);
+static void test_get_invalid_key(void);
 static void test_many_inserts_grow_the_tree(void);
 static void test_large_values(void);
 
-static void assert_lookup(btree *tree, const char *key, const char *val);
-static bool lookup(btree *tree, slice key, slice *val);
+static void assert_get(btree *tree, const char *key, const char *val);
 
 int main(void) {
     test_init_creates_sentinel_leaf();
@@ -26,6 +25,7 @@ int main(void) {
     test_insert_several();
     test_insert_existing_key_updates();
     test_missing_key();
+    test_get_invalid_key();
 
     test_many_inserts_grow_the_tree();
     test_large_values();
@@ -58,7 +58,7 @@ static void test_first_insert(void) {
     btree_insert(&tree, str("a"), str("1"));
 
     assert(node_get_key_count(pager_get(tree.pager, tree.root)) == 2);
-    assert_lookup(&tree, "a", "1");
+    assert_get(&tree, "a", "1");
 
     memory_pager_destroy(&mem);
 }
@@ -73,9 +73,9 @@ static void test_insert_several(void) {
     btree_insert(&tree, str("a"), str("1"));
     btree_insert(&tree, str("c"), str("3"));
 
-    assert_lookup(&tree, "a", "1");
-    assert_lookup(&tree, "b", "2");
-    assert_lookup(&tree, "c", "3");
+    assert_get(&tree, "a", "1");
+    assert_get(&tree, "b", "2");
+    assert_get(&tree, "c", "3");
 
     memory_pager_destroy(&mem);
 }
@@ -89,7 +89,7 @@ static void test_insert_existing_key_updates(void) {
     btree_insert(&tree, str("a"), str("1"));
     btree_insert(&tree, str("a"), str("updated"));
 
-    assert_lookup(&tree, "a", "updated");
+    assert_get(&tree, "a", "updated");
     assert(node_get_key_count(pager_get(tree.pager, tree.root)) == 2);
 
     memory_pager_destroy(&mem);
@@ -104,8 +104,22 @@ static void test_missing_key(void) {
 
     btree_insert(&tree, str("b"), str("2"));
 
-    assert(!lookup(&tree, str("a"), &found));
-    assert(!lookup(&tree, str("c"), &found));
+    assert(btree_get(&tree, str("a"), &found) == BTREE_NOT_FOUND);
+    assert(btree_get(&tree, str("c"), &found) == BTREE_NOT_FOUND);
+
+    memory_pager_destroy(&mem);
+}
+
+static void test_get_invalid_key(void) {
+    static uint8_t long_key[BTREE_MAX_KEY_SIZE + 1];
+    memory_pager mem;
+    btree tree;
+    slice found;
+    memory_pager_init(&mem);
+    btree_init(&tree, &mem.base);
+
+    assert(btree_get(&tree, str(""), &found) == BTREE_KEY_INVALID);
+    assert(btree_get(&tree, (slice){long_key, BTREE_MAX_KEY_SIZE + 1}, &found) == BTREE_KEY_INVALID);
 
     memory_pager_destroy(&mem);
 }
@@ -129,7 +143,7 @@ static void test_many_inserts_grow_the_tree(void) {
     for (int i = 0; i < 2000; i++) {
         snprintf(key, sizeof key, "key%05d", i);
         snprintf(val, sizeof val, "val%05d", i);
-        assert_lookup(&tree, key, val);
+        assert_get(&tree, key, val);
     }
 
     memory_pager_destroy(&mem);
@@ -151,34 +165,16 @@ static void test_large_values(void) {
 
     for (int i = 0; i < 20; i++) {
         snprintf(key, sizeof key, "big%02d", i);
-        assert(lookup(&tree, str(key), &found));
+        assert(btree_get(&tree, str(key), &found) == BTREE_OK);
         assert(found.len == BTREE_MAX_VAL_SIZE);
     }
 
     memory_pager_destroy(&mem);
 }
 
-static void assert_lookup(btree *tree, const char *key, const char *val) {
+static void assert_get(btree *tree, const char *key, const char *val) {
     slice found;
 
-    assert(lookup(tree, str(key), &found));
+    assert(btree_get(tree, str(key), &found) == BTREE_OK);
     assert(slice_compare(found, str(val)) == 0);
-}
-
-static bool lookup(btree *tree, slice key, slice *val) {
-    const uint8_t *node = pager_get(tree->pager, tree->root);
-
-    while (node_get_type(node) == NODE_INTERNAL) {
-        position p = node_find_position(node, key);
-        uint16_t child = p.found ? p.index : (uint16_t)(p.index - 1);
-        node = pager_get(tree->pager, node_get_ptr(node, child));
-    }
-
-    position p = node_find_position(node, key);
-
-    if (p.found) {
-        *val = node_get_val(node, p.index);
-    }
-
-    return p.found;
 }

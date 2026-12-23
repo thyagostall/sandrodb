@@ -1,9 +1,12 @@
 #include "btree.h"
 
 #include <assert.h>
+#include <stdbool.h>
 
 #include "node.h"
 
+static bool key_is_valid(slice key);
+static uint16_t find_child(const uint8_t *node, slice key);
 static void insert_into(btree *tree, uint8_t *new, const uint8_t *node, slice key, slice val);
 static uint16_t store_split(btree *tree, uint64_t old_id, const uint8_t *node,
                             uint8_t pieces[3][BTREE_PAGE_SIZE], child_ref *children);
@@ -20,8 +23,29 @@ void btree_init(btree *tree, pager *pager) {
     tree->root = pager_new(pager, leaf);
 }
 
+int btree_get(btree *tree, slice key, slice *val) {
+    if (!key_is_valid(key)) {
+        return BTREE_KEY_INVALID;
+    }
+
+    const uint8_t *node = pager_get(tree->pager, tree->root);
+
+    while (node_get_type(node) == NODE_INTERNAL) {
+        node = pager_get(tree->pager, node_get_ptr(node, find_child(node, key)));
+    }
+
+    position p = node_find_position(node, key);
+
+    if (!p.found) {
+        return BTREE_NOT_FOUND;
+    }
+
+    *val = node_get_val(node, p.index);
+    return BTREE_OK;
+}
+
 void btree_insert(btree *tree, slice key, slice val) {
-    assert(key.len > 0 && key.len <= BTREE_MAX_KEY_SIZE);
+    assert(key_is_valid(key));
     assert(val.len <= BTREE_MAX_VAL_SIZE);
 
     uint8_t new[2 * BTREE_PAGE_SIZE] = {0};
@@ -34,10 +58,21 @@ void btree_insert(btree *tree, slice key, slice val) {
     tree->root = count == 1 ? children[0].id : store_root(tree, children, count);
 }
 
-static void insert_into(btree *tree, uint8_t *new, const uint8_t *node, slice key, slice val) {
+static bool key_is_valid(slice key) {
+    return key.len > 0 && key.len <= BTREE_MAX_KEY_SIZE;
+}
+
+static uint16_t find_child(const uint8_t *node, slice key) {
     position p = node_find_position(node, key);
 
+    assert(p.found || p.index > 0);
+    return p.found ? p.index : (uint16_t)(p.index - 1);
+}
+
+static void insert_into(btree *tree, uint8_t *new, const uint8_t *node, slice key, slice val) {
     if (node_get_type(node) == NODE_LEAF) {
+        position p = node_find_position(node, key);
+
         if (p.found) {
             leaf_update(new, node, p.index, key, val);
         } else {
@@ -47,8 +82,7 @@ static void insert_into(btree *tree, uint8_t *new, const uint8_t *node, slice ke
         return;
     }
 
-    assert(p.found || p.index > 0);
-    uint16_t child_index = p.found ? p.index : (uint16_t)(p.index - 1);
+    uint16_t child_index = find_child(node, key);
     uint64_t child_id = node_get_ptr(node, child_index);
 
     uint8_t child[2 * BTREE_PAGE_SIZE] = {0};
