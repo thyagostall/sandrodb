@@ -91,6 +91,26 @@ void leaf_update(uint8_t *new, const uint8_t *old, uint16_t i, slice key, slice 
     node_copy_entries(new, (uint16_t)(i + 1), old, (uint16_t)(i + 1), (uint16_t)(old_count - i - 1));
 }
 
+void node_replace_child(uint8_t *new, const uint8_t *old, uint16_t child_index,
+                        const child_ref *children, uint16_t count) {
+    uint16_t old_count = node_get_key_count(old);
+    assert(child_index < old_count);
+
+    uint16_t after = (uint16_t)(child_index + 1);
+    uint16_t after_count = (uint16_t)(old_count - after);
+
+    node_set_type(new, NODE_INTERNAL);
+    node_set_key_count(new, (uint16_t)(old_count - 1 + count));
+
+    node_copy_entries(new, 0, old, 0, child_index);
+
+    for (uint16_t k = 0; k < count; k++) {
+        node_set_entry(new, (uint16_t)(child_index + k), children[k].id, children[k].key, (slice){0});
+    }
+
+    node_copy_entries(new, (uint16_t)(child_index + count), old, after, after_count);
+}
+
 position node_find_position(const uint8_t *node, slice key) {
     uint16_t count = node_get_key_count(node);
 

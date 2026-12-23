@@ -447,6 +447,104 @@ static void test_split_in_three(void) {
     assert(slice_eq(node_get_key(out[2], 0), str("c")));
 }
 
+static void build_internal_node(uint8_t *node) {
+    node_set_type(node, NODE_INTERNAL);
+    node_set_key_count(node, 3);
+
+    node_set_entry(node, 0, 5, str(""), (slice){0});
+    node_set_entry(node, 1, 9, str("f"), (slice){0});
+    node_set_entry(node, 2, 2, str("p"), (slice){0});
+}
+
+static void assert_child(const uint8_t *node, uint16_t i, uint64_t id, const char *key) {
+    assert(node_get_ptr(node, i) == id);
+    assert(slice_eq(node_get_key(node, i), str(key)));
+    assert(node_get_val(node, i).len == 0);
+}
+
+static void test_replace_child_with_one(void) {
+    uint8_t old[BTREE_PAGE_SIZE] = {0};
+    uint8_t new[2 * BTREE_PAGE_SIZE] = {0};
+    build_internal_node(old);
+
+    node_replace_child(new, old, 1, (child_ref[]){{12, str("f")}}, 1);
+
+    assert(node_get_type(new) == NODE_INTERNAL);
+    assert(node_get_key_count(new) == 3);
+    assert_child(new, 0, 5, "");
+    assert_child(new, 1, 12, "f");
+    assert_child(new, 2, 2, "p");
+}
+
+static void test_replace_child_with_two(void) {
+    uint8_t old[BTREE_PAGE_SIZE] = {0};
+    uint8_t new[2 * BTREE_PAGE_SIZE] = {0};
+    build_internal_node(old);
+
+    node_replace_child(new, old, 1, (child_ref[]){{12, str("f")}, {13, str("k")}}, 2);
+
+    assert(node_get_key_count(new) == 4);
+    assert_child(new, 0, 5, "");
+    assert_child(new, 1, 12, "f");
+    assert_child(new, 2, 13, "k");
+    assert_child(new, 3, 2, "p");
+}
+
+static void test_replace_child_with_three(void) {
+    uint8_t old[BTREE_PAGE_SIZE] = {0};
+    uint8_t new[2 * BTREE_PAGE_SIZE] = {0};
+    build_internal_node(old);
+
+    node_replace_child(new, old, 1, (child_ref[]){{12, str("f")}, {13, str("h")}, {14, str("k")}}, 3);
+
+    assert(node_get_key_count(new) == 5);
+    assert_child(new, 0, 5, "");
+    assert_child(new, 1, 12, "f");
+    assert_child(new, 2, 13, "h");
+    assert_child(new, 3, 14, "k");
+    assert_child(new, 4, 2, "p");
+}
+
+static void test_replace_first_child(void) {
+    uint8_t old[BTREE_PAGE_SIZE] = {0};
+    uint8_t new[2 * BTREE_PAGE_SIZE] = {0};
+    build_internal_node(old);
+
+    node_replace_child(new, old, 0, (child_ref[]){{20, str("")}, {21, str("c")}}, 2);
+
+    assert(node_get_key_count(new) == 4);
+    assert_child(new, 0, 20, "");
+    assert_child(new, 1, 21, "c");
+    assert_child(new, 2, 9, "f");
+    assert_child(new, 3, 2, "p");
+}
+
+static void test_replace_last_child(void) {
+    uint8_t old[BTREE_PAGE_SIZE] = {0};
+    uint8_t new[2 * BTREE_PAGE_SIZE] = {0};
+    build_internal_node(old);
+
+    node_replace_child(new, old, 2, (child_ref[]){{30, str("p")}, {31, str("t")}}, 2);
+
+    assert(node_get_key_count(new) == 4);
+    assert_child(new, 0, 5, "");
+    assert_child(new, 1, 9, "f");
+    assert_child(new, 2, 30, "p");
+    assert_child(new, 3, 31, "t");
+}
+
+static void test_replace_child_keeps_old_node(void) {
+    uint8_t old[BTREE_PAGE_SIZE] = {0};
+    uint8_t before[BTREE_PAGE_SIZE] = {0};
+    uint8_t new[2 * BTREE_PAGE_SIZE] = {0};
+    build_internal_node(old);
+    memcpy(before, old, BTREE_PAGE_SIZE);
+
+    node_replace_child(new, old, 1, (child_ref[]){{12, str("f")}, {13, str("k")}}, 2);
+
+    assert(memcmp(old, before, BTREE_PAGE_SIZE) == 0);
+}
+
 int main(void) {
     test_set_get_type();
     test_set_get_key_count();
@@ -489,6 +587,13 @@ int main(void) {
     test_split_not_needed();
     test_split_in_two();
     test_split_in_three();
+
+    test_replace_child_with_one();
+    test_replace_child_with_two();
+    test_replace_child_with_three();
+    test_replace_first_child();
+    test_replace_last_child();
+    test_replace_child_keeps_old_node();
 
     printf("ok\n");
     return 0;

@@ -35,6 +35,11 @@ typedef struct {
     bool found;
 } position;
 
+typedef struct {
+    uint64_t id;
+    slice key;
+} child_ref;
+
 uint16_t node_get_type(const uint8_t *node);
 void node_set_type(uint8_t *node, uint16_t type);
 
@@ -58,6 +63,9 @@ void node_copy_entries(uint8_t *new, uint16_t dst, const uint8_t *old, uint16_t 
 
 void leaf_insert(uint8_t *new, const uint8_t *old, uint16_t i, slice key, slice val);
 void leaf_update(uint8_t *new, const uint8_t *old, uint16_t i, slice key, slice val);
+
+void node_replace_child(uint8_t *new, const uint8_t *old, uint16_t child_index,
+                        const child_ref *children, uint16_t count);
 
 position node_find_position(const uint8_t *node, slice key);
 
