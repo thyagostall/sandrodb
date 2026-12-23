@@ -1,7 +1,6 @@
 #include "node.h"
 
 #include <assert.h>
-#include <string.h>
 
 #include "bytes.h"
 
@@ -152,62 +151,59 @@ position node_find_position(const uint8_t *node, slice key) {
     return (position){.index = count, .found = false};
 }
 
-static int left_half_size(const uint8_t *old, uint16_t left_count) {
-    return NODE_HEADER_SIZE
-         + (NODE_POINTER_SIZE + NODE_OFFSET_SIZE) * left_count
-         + node_get_offset(old, left_count);
+static uint16_t range_size(const uint8_t *node, uint16_t from, uint16_t to) {
+    return (uint16_t)(NODE_HEADER_SIZE
+                      + (NODE_POINTER_SIZE + NODE_OFFSET_SIZE) * (to - from)
+                      + node_get_offset(node, to)
+                      - node_get_offset(node, from));
 }
 
-static int right_half_size(const uint8_t *old, uint16_t left_count) {
-    return node_get_size(old) - left_half_size(old, left_count) + NODE_HEADER_SIZE;
+static uint16_t find_split_point(const uint8_t *node, uint16_t from, uint16_t to) {
+    uint16_t split = (uint16_t)(from + (to - from) / 2);
+
+    while (range_size(node, from, split) > BTREE_PAGE_SIZE) {
+        split--;
+    }
+    assert(split > from);
+
+    while (range_size(node, split, to) > BTREE_PAGE_SIZE) {
+        split++;
+    }
+    assert(split < to);
+
+    return split;
 }
 
-static void split_in_two(uint8_t *left, uint8_t *right, const uint8_t *old) {
-    uint16_t count = node_get_key_count(old);
-    uint16_t left_count = count / 2;
+static void build_from_range(uint8_t *new, const uint8_t *old, uint16_t from, uint16_t to) {
+    assert(range_size(old, from, to) <= BTREE_PAGE_SIZE);
 
-    while (left_half_size(old, left_count) > BTREE_PAGE_SIZE) {
-        left_count--;
-    }
-    assert(left_count >= 1);
+    uint16_t count = (uint16_t)(to - from);
 
-    while (right_half_size(old, left_count) > BTREE_PAGE_SIZE) {
-        left_count++;
-    }
-    assert(left_count < count);
-
-    uint16_t right_count = (uint16_t)(count - left_count);
-
-    node_set_type(left, node_get_type(old));
-    node_set_key_count(left, left_count);
-    node_copy_entries(left, 0, old, 0, left_count);
-
-    node_set_type(right, node_get_type(old));
-    node_set_key_count(right, right_count);
-    node_copy_entries(right, 0, old, left_count, right_count);
-
-    assert(node_get_size(right) <= BTREE_PAGE_SIZE);
+    node_set_type(new, node_get_type(old));
+    node_set_key_count(new, count);
+    node_copy_entries(new, 0, old, from, count);
 }
 
 uint16_t node_split(const uint8_t *old, uint8_t out[3][BTREE_PAGE_SIZE]) {
-    if (node_get_size(old) <= BTREE_PAGE_SIZE) {
-        memcpy(out[0], old, BTREE_PAGE_SIZE);
+    uint16_t count = node_get_key_count(old);
+
+    if (range_size(old, 0, count) <= BTREE_PAGE_SIZE) {
+        build_from_range(out[0], old, 0, count);
         return 1;
     }
 
-    uint8_t left[2 * BTREE_PAGE_SIZE];
-    uint8_t right[BTREE_PAGE_SIZE];
-    split_in_two(left, right, old);
+    uint16_t right_start = find_split_point(old, 0, count);
 
-    if (node_get_size(left) <= BTREE_PAGE_SIZE) {
-        memcpy(out[0], left, BTREE_PAGE_SIZE);
-        memcpy(out[1], right, BTREE_PAGE_SIZE);
+    if (range_size(old, 0, right_start) <= BTREE_PAGE_SIZE) {
+        build_from_range(out[0], old, 0, right_start);
+        build_from_range(out[1], old, right_start, count);
         return 2;
     }
 
-    split_in_two(out[0], out[1], left);
-    memcpy(out[2], right, BTREE_PAGE_SIZE);
-    assert(node_get_size(out[0]) <= BTREE_PAGE_SIZE);
+    uint16_t middle_start = find_split_point(old, 0, right_start);
 
+    build_from_range(out[0], old, 0, middle_start);
+    build_from_range(out[1], old, middle_start, right_start);
+    build_from_range(out[2], old, right_start, count);
     return 3;
 }
