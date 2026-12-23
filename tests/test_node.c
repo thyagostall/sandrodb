@@ -36,6 +36,9 @@ static void test_leaf_insert_at_start(void);
 static void test_leaf_insert_in_middle(void);
 static void test_leaf_insert_at_end(void);
 static void test_leaf_update(void);
+static void test_leaf_delete_first(void);
+static void test_leaf_delete_middle(void);
+static void test_leaf_delete_last(void);
 static void test_leaf_insert_and_update_keep_old_node(void);
 static void test_find_position_existing_keys(void);
 static void test_find_position_missing_keys(void);
@@ -91,6 +94,9 @@ int main(void) {
     test_leaf_insert_in_middle();
     test_leaf_insert_at_end();
     test_leaf_update();
+    test_leaf_delete_first();
+    test_leaf_delete_middle();
+    test_leaf_delete_last();
     test_leaf_insert_and_update_keep_old_node();
 
     test_find_position_existing_keys();
@@ -423,6 +429,45 @@ static void test_leaf_update(void) {
     assert_entry(new, 0, "a", "1");
     assert_entry(new, 1, "b", "updated");
     assert_entry(new, 2, "c", "333");
+}
+
+static void test_leaf_delete_first(void) {
+    uint8_t old[BTREE_PAGE_SIZE] = {0};
+    uint8_t new[BTREE_PAGE_SIZE] = {0};
+    build_old_node(old);
+
+    leaf_delete(new, old, 0);
+
+    assert(node_get_type(new) == NODE_LEAF);
+    assert(node_get_key_count(new) == 2);
+    assert_entry(new, 0, "b", "22");
+    assert_entry(new, 1, "c", "333");
+}
+
+static void test_leaf_delete_middle(void) {
+    uint8_t old[BTREE_PAGE_SIZE] = {0};
+    uint8_t new[BTREE_PAGE_SIZE] = {0};
+    build_old_node(old);
+
+    leaf_delete(new, old, 1);
+
+    assert(node_get_type(new) == NODE_LEAF);
+    assert(node_get_key_count(new) == 2);
+    assert_entry(new, 0, "a", "1");
+    assert_entry(new, 1, "c", "333");
+}
+
+static void test_leaf_delete_last(void) {
+    uint8_t old[BTREE_PAGE_SIZE] = {0};
+    uint8_t new[BTREE_PAGE_SIZE] = {0};
+    build_old_node(old);
+
+    leaf_delete(new, old, 2);
+
+    assert(node_get_type(new) == NODE_LEAF);
+    assert(node_get_key_count(new) == 2);
+    assert_entry(new, 0, "a", "1");
+    assert_entry(new, 1, "b", "22");
 }
 
 static void test_leaf_insert_and_update_keep_old_node(void) {

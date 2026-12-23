@@ -63,6 +63,7 @@ void node_copy_entries(uint8_t *new, uint16_t dst, const uint8_t *old, uint16_t 
 
 void leaf_insert(uint8_t *new, const uint8_t *old, uint16_t i, slice key, slice val);
 void leaf_update(uint8_t *new, const uint8_t *old, uint16_t i, slice key, slice val);
+void leaf_delete(uint8_t *new, const uint8_t *old, uint16_t i);
 
 void node_replace_child(uint8_t *new, const uint8_t *old, uint16_t child_index,
                         const child_ref *children, uint16_t count);
