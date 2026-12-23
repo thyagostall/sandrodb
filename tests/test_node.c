@@ -391,17 +391,6 @@ static slice val_of_size(uint16_t len) {
     return (slice){.data = filler, .len = len};
 }
 
-static void build_big_leaf(uint8_t *node, uint16_t count, const uint16_t *val_sizes) {
-    static const char *keys[] = {"a", "b", "c", "d"};
-
-    node_set_type(node, NODE_LEAF);
-    node_set_key_count(node, count);
-
-    for (uint16_t i = 0; i < count; i++) {
-        node_set_entry(node, i, 0, str(keys[i]), val_of_size(val_sizes[i]));
-    }
-}
-
 static void assert_fits_in_page(const uint8_t *node) {
     assert(node_get_size(node) <= BTREE_PAGE_SIZE);
 }
@@ -420,7 +409,11 @@ static void test_split_not_needed(void) {
 static void test_split_in_two(void) {
     uint8_t old[2 * BTREE_PAGE_SIZE] = {0};
     uint8_t out[3][BTREE_PAGE_SIZE];
-    build_big_leaf(old, 3, (uint16_t[]){1500, 1500, 1500});
+    node_set_type(old, NODE_LEAF);
+    node_set_key_count(old, 3);
+    node_set_entry(old, 0, 0, str("a"), val_of_size(1500));
+    node_set_entry(old, 1, 0, str("b"), val_of_size(1500));
+    node_set_entry(old, 2, 0, str("c"), val_of_size(1500));
 
     uint16_t count = node_split(old, out);
 
@@ -437,7 +430,11 @@ static void test_split_in_two(void) {
 static void test_split_in_three(void) {
     uint8_t old[2 * BTREE_PAGE_SIZE] = {0};
     uint8_t out[3][BTREE_PAGE_SIZE];
-    build_big_leaf(old, 3, (uint16_t[]){3000, 3000, 2000});
+    node_set_type(old, NODE_LEAF);
+    node_set_key_count(old, 3);
+    node_set_entry(old, 0, 0, str("a"), val_of_size(3000));
+    node_set_entry(old, 1, 0, str("b"), val_of_size(3000));
+    node_set_entry(old, 2, 0, str("c"), val_of_size(2000));
 
     uint16_t count = node_split(old, out);
 
