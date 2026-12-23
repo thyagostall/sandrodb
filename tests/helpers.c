@@ -1,6 +1,7 @@
 #include "helpers.h"
 
 #include <assert.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "node.h"
@@ -24,6 +25,28 @@ slice str(const char *s) {
 
 slice val_of_size(uint16_t len) {
     return (slice){.data = zero_bytes, .len = len};
+}
+
+slice long_key(char buf[BTREE_MAX_KEY_SIZE], int i) {
+    memset(buf, 'x', BTREE_MAX_KEY_SIZE);
+
+    char prefix[8];
+    snprintf(prefix, sizeof prefix, "%05d", i);
+    memcpy(buf, prefix, 5);
+
+    return (slice){.data = (const uint8_t *)buf, .len = BTREE_MAX_KEY_SIZE};
+}
+
+int tree_height(btree *tree) {
+    const uint8_t *node = pager_get(tree->pager, tree->root);
+    int height = 1;
+
+    while (node_get_type(node) == NODE_INTERNAL) {
+        node = pager_get(tree->pager, node_get_ptr(node, 0));
+        height++;
+    }
+
+    return height;
 }
 
 void assert_get(btree *tree, const char *key, const char *val) {
