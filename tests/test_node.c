@@ -385,6 +385,71 @@ static void test_find_position_empty_node(void) {
     assert_position(node_find_position(node, str("a")), 0, false);
 }
 
+static uint8_t filler[BTREE_MAX_VAL_SIZE];
+
+static slice val_of_size(uint16_t len) {
+    return (slice){.data = filler, .len = len};
+}
+
+static void build_big_leaf(uint8_t *node, uint16_t count, const uint16_t *val_sizes) {
+    static const char *keys[] = {"a", "b", "c", "d"};
+
+    node_set_type(node, NODE_LEAF);
+    node_set_key_count(node, count);
+
+    for (uint16_t i = 0; i < count; i++) {
+        node_set_entry(node, i, 0, str(keys[i]), val_of_size(val_sizes[i]));
+    }
+}
+
+static void assert_fits_in_page(const uint8_t *node) {
+    assert(node_get_size(node) <= BTREE_PAGE_SIZE);
+}
+
+static void test_split_not_needed(void) {
+    uint8_t old[2 * BTREE_PAGE_SIZE] = {0};
+    uint8_t out[3][BTREE_PAGE_SIZE];
+    build_old_node(old);
+
+    uint16_t count = node_split(old, out);
+
+    assert(count == 1);
+    assert(memcmp(out[0], old, node_get_size(old)) == 0);
+}
+
+static void test_split_in_two(void) {
+    uint8_t old[2 * BTREE_PAGE_SIZE] = {0};
+    uint8_t out[3][BTREE_PAGE_SIZE];
+    build_big_leaf(old, 3, (uint16_t[]){1500, 1500, 1500});
+
+    uint16_t count = node_split(old, out);
+
+    assert(count == 2);
+    assert_fits_in_page(out[0]);
+    assert_fits_in_page(out[1]);
+    assert(node_get_type(out[0]) == NODE_LEAF);
+    assert(node_get_type(out[1]) == NODE_LEAF);
+    assert(node_get_key_count(out[0]) + node_get_key_count(out[1]) == 3);
+    assert(slice_eq(node_get_key(out[0], 0), str("a")));
+    assert(slice_eq(node_get_key(out[1], node_get_key_count(out[1]) - 1), str("c")));
+}
+
+static void test_split_in_three(void) {
+    uint8_t old[2 * BTREE_PAGE_SIZE] = {0};
+    uint8_t out[3][BTREE_PAGE_SIZE];
+    build_big_leaf(old, 3, (uint16_t[]){3000, 3000, 2000});
+
+    uint16_t count = node_split(old, out);
+
+    assert(count == 3);
+    assert_fits_in_page(out[0]);
+    assert_fits_in_page(out[1]);
+    assert_fits_in_page(out[2]);
+    assert(slice_eq(node_get_key(out[0], 0), str("a")));
+    assert(slice_eq(node_get_key(out[1], 0), str("b")));
+    assert(slice_eq(node_get_key(out[2], 0), str("c")));
+}
+
 int main(void) {
     test_set_get_type();
     test_set_get_key_count();
@@ -423,6 +488,10 @@ int main(void) {
     test_find_position_existing_keys();
     test_find_position_missing_keys();
     test_find_position_empty_node();
+
+    test_split_not_needed();
+    test_split_in_two();
+    test_split_in_three();
 
     printf("ok\n");
     return 0;

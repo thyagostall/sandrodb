@@ -61,4 +61,6 @@ void leaf_update(uint8_t *new, const uint8_t *old, uint16_t i, slice key, slice 
 
 position node_find_position(const uint8_t *node, slice key);
 
+uint16_t node_split(const uint8_t *old, uint8_t out[3][BTREE_PAGE_SIZE]);
+
 #endif

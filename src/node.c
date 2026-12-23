@@ -1,6 +1,7 @@
 #include "node.h"
 
 #include <assert.h>
+#include <string.h>
 
 #include "bytes.h"
 
@@ -149,4 +150,64 @@ position node_find_position(const uint8_t *node, slice key) {
     }
 
     return (position){.index = count, .found = false};
+}
+
+static int left_half_size(const uint8_t *old, uint16_t left_count) {
+    return NODE_HEADER_SIZE
+         + (NODE_POINTER_SIZE + NODE_OFFSET_SIZE) * left_count
+         + node_get_offset(old, left_count);
+}
+
+static int right_half_size(const uint8_t *old, uint16_t left_count) {
+    return node_get_size(old) - left_half_size(old, left_count) + NODE_HEADER_SIZE;
+}
+
+static void split_in_two(uint8_t *left, uint8_t *right, const uint8_t *old) {
+    uint16_t count = node_get_key_count(old);
+    uint16_t left_count = count / 2;
+
+    while (left_half_size(old, left_count) > BTREE_PAGE_SIZE) {
+        left_count--;
+    }
+    assert(left_count >= 1);
+
+    while (right_half_size(old, left_count) > BTREE_PAGE_SIZE) {
+        left_count++;
+    }
+    assert(left_count < count);
+
+    uint16_t right_count = (uint16_t)(count - left_count);
+
+    node_set_type(left, node_get_type(old));
+    node_set_key_count(left, left_count);
+    node_copy_entries(left, 0, old, 0, left_count);
+
+    node_set_type(right, node_get_type(old));
+    node_set_key_count(right, right_count);
+    node_copy_entries(right, 0, old, left_count, right_count);
+
+    assert(node_get_size(right) <= BTREE_PAGE_SIZE);
+}
+
+uint16_t node_split(const uint8_t *old, uint8_t out[3][BTREE_PAGE_SIZE]) {
+    if (node_get_size(old) <= BTREE_PAGE_SIZE) {
+        memcpy(out[0], old, BTREE_PAGE_SIZE);
+        return 1;
+    }
+
+    uint8_t left[2 * BTREE_PAGE_SIZE];
+    uint8_t right[BTREE_PAGE_SIZE];
+    split_in_two(left, right, old);
+
+    if (node_get_size(left) <= BTREE_PAGE_SIZE) {
+        memcpy(out[0], left, BTREE_PAGE_SIZE);
+        memcpy(out[1], right, BTREE_PAGE_SIZE);
+        return 2;
+    }
+
+    split_in_two(out[0], out[1], left);
+    memcpy(out[2], right, BTREE_PAGE_SIZE);
+    assert(node_get_size(out[0]) <= BTREE_PAGE_SIZE);
+
+    return 3;
 }
