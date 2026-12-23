@@ -8,8 +8,6 @@
 
 #include "helpers.h"
 
-static uint8_t filler[BTREE_MAX_VAL_SIZE];
-
 static void test_set_get_type(void);
 static void test_set_get_key_count(void);
 static void test_type_and_key_count_are_independent(void);
@@ -56,7 +54,6 @@ static void test_replace_child_keeps_old_node(void);
 static void build_old_node(uint8_t *old);
 static void assert_entry(const uint8_t *node, uint16_t i, const char *key, const char *val);
 static void assert_position(position p, uint16_t index, bool found);
-static slice val_of_size(uint16_t len);
 static void assert_fits_in_page(const uint8_t *node);
 static void build_internal_node(uint8_t *node);
 static void assert_child(const uint8_t *node, uint16_t i, uint64_t id, const char *key);
@@ -661,10 +658,6 @@ static void assert_entry(const uint8_t *node, uint16_t i, const char *key, const
 static void assert_position(position p, uint16_t index, bool found) {
     assert(p.index == index);
     assert(p.found == found);
-}
-
-static slice val_of_size(uint16_t len) {
-    return (slice){.data = filler, .len = len};
 }
 
 static void assert_fits_in_page(const uint8_t *node) {

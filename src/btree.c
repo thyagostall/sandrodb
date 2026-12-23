@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #include "node.h"
 
@@ -12,6 +13,7 @@ static void insert_into(btree *tree, uint8_t *new, const uint8_t *node, slice ke
 static uint16_t store_split(btree *tree, uint64_t old_id, const uint8_t *node,
                             uint8_t pieces[3][BTREE_PAGE_SIZE], child_ref *children);
 static uint64_t store_root(btree *tree, const child_ref *children, uint16_t count);
+static bool fits_merged(const uint8_t *a, const uint8_t *b);
 
 void btree_init(btree *tree, pager *pager) {
     uint8_t leaf[BTREE_PAGE_SIZE] = {0};
@@ -63,6 +65,30 @@ int btree_insert(btree *tree, slice key, slice val) {
 
     tree->root = count == 1 ? children[0].id : store_root(tree, children, count);
     return BTREE_OK;
+}
+
+merge should_merge(btree *tree, const uint8_t *parent, uint16_t idx, const uint8_t *updated) {
+    if (node_get_size(updated) > BTREE_PAGE_SIZE / 4) {
+        return (merge){.side = 0, .sibling = NULL};
+    }
+
+    if (idx > 0) {
+        const uint8_t *left = pager_get(tree->pager, node_get_ptr(parent, (uint16_t)(idx - 1)));
+
+        if (fits_merged(left, updated)) {
+            return (merge){.side = -1, .sibling = left};
+        }
+    }
+
+    if (idx + 1 < node_get_key_count(parent)) {
+        const uint8_t *right = pager_get(tree->pager, node_get_ptr(parent, (uint16_t)(idx + 1)));
+
+        if (fits_merged(updated, right)) {
+            return (merge){.side = +1, .sibling = right};
+        }
+    }
+
+    return (merge){.side = 0, .sibling = NULL};
 }
 
 static bool key_is_valid(slice key) {
@@ -131,4 +157,8 @@ static uint64_t store_root(btree *tree, const child_ref *children, uint16_t coun
     }
 
     return pager_new(tree->pager, root);
+}
+
+static bool fits_merged(const uint8_t *a, const uint8_t *b) {
+    return node_get_size(a) + node_get_size(b) - NODE_HEADER_SIZE <= BTREE_PAGE_SIZE;
 }
