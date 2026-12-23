@@ -9,29 +9,29 @@
 #include "node.h"
 #include "pager_memory.h"
 
-static bool lookup(btree *tree, slice key, slice *val) {
-    const uint8_t *node = pager_get(tree->pager, tree->root);
+static void test_init_creates_sentinel_leaf(void);
+static void test_first_insert(void);
+static void test_insert_several(void);
+static void test_insert_existing_key_updates(void);
+static void test_missing_key(void);
+static void test_many_inserts_grow_the_tree(void);
+static void test_large_values(void);
 
-    while (node_get_type(node) == NODE_INTERNAL) {
-        position p = node_find_position(node, key);
-        uint16_t child = p.found ? p.index : (uint16_t)(p.index - 1);
-        node = pager_get(tree->pager, node_get_ptr(node, child));
-    }
+static void assert_lookup(btree *tree, const char *key, const char *val);
+static bool lookup(btree *tree, slice key, slice *val);
 
-    position p = node_find_position(node, key);
+int main(void) {
+    test_init_creates_sentinel_leaf();
+    test_first_insert();
+    test_insert_several();
+    test_insert_existing_key_updates();
+    test_missing_key();
 
-    if (p.found) {
-        *val = node_get_val(node, p.index);
-    }
+    test_many_inserts_grow_the_tree();
+    test_large_values();
 
-    return p.found;
-}
-
-static void assert_lookup(btree *tree, const char *key, const char *val) {
-    slice found;
-
-    assert(lookup(tree, str(key), &found));
-    assert(slice_compare(found, str(val)) == 0);
+    printf("ok\n");
+    return 0;
 }
 
 static void test_init_creates_sentinel_leaf(void) {
@@ -158,16 +158,27 @@ static void test_large_values(void) {
     memory_pager_destroy(&mem);
 }
 
-int main(void) {
-    test_init_creates_sentinel_leaf();
-    test_first_insert();
-    test_insert_several();
-    test_insert_existing_key_updates();
-    test_missing_key();
+static void assert_lookup(btree *tree, const char *key, const char *val) {
+    slice found;
 
-    test_many_inserts_grow_the_tree();
-    test_large_values();
+    assert(lookup(tree, str(key), &found));
+    assert(slice_compare(found, str(val)) == 0);
+}
 
-    printf("ok\n");
-    return 0;
+static bool lookup(btree *tree, slice key, slice *val) {
+    const uint8_t *node = pager_get(tree->pager, tree->root);
+
+    while (node_get_type(node) == NODE_INTERNAL) {
+        position p = node_find_position(node, key);
+        uint16_t child = p.found ? p.index : (uint16_t)(p.index - 1);
+        node = pager_get(tree->pager, node_get_ptr(node, child));
+    }
+
+    position p = node_find_position(node, key);
+
+    if (p.found) {
+        *val = node_get_val(node, p.index);
+    }
+
+    return p.found;
 }

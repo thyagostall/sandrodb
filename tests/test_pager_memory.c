@@ -7,10 +7,23 @@
 
 #include "node.h"
 
-static void make_page(uint8_t *page, uint8_t marker) {
-    memset(page, 0, BTREE_PAGE_SIZE);
-    node_set_type(page, NODE_LEAF);
-    page[BTREE_PAGE_SIZE - 1] = marker;
+static void test_ids_start_at_one(void);
+static void test_get_returns_stored_page(void);
+static void test_new_copies_the_page(void);
+static void test_free_keeps_other_pages(void);
+static void test_many_pages(void);
+
+static void make_page(uint8_t *page, uint8_t marker);
+
+int main(void) {
+    test_ids_start_at_one();
+    test_get_returns_stored_page();
+    test_new_copies_the_page();
+    test_free_keeps_other_pages();
+    test_many_pages();
+
+    printf("ok\n");
+    return 0;
 }
 
 static void test_ids_start_at_one(void) {
@@ -89,13 +102,8 @@ static void test_many_pages(void) {
     memory_pager_destroy(&mem);
 }
 
-int main(void) {
-    test_ids_start_at_one();
-    test_get_returns_stored_page();
-    test_new_copies_the_page();
-    test_free_keeps_other_pages();
-    test_many_pages();
-
-    printf("ok\n");
-    return 0;
+static void make_page(uint8_t *page, uint8_t marker) {
+    memset(page, 0, BTREE_PAGE_SIZE);
+    node_set_type(page, NODE_LEAF);
+    page[BTREE_PAGE_SIZE - 1] = marker;
 }

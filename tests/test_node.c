@@ -8,6 +8,110 @@
 
 #include "helpers.h"
 
+static uint8_t filler[BTREE_MAX_VAL_SIZE];
+
+static void test_set_get_type(void);
+static void test_set_get_key_count(void);
+static void test_type_and_key_count_are_independent(void);
+static void test_set_get_ptr(void);
+static void test_ptr_position(void);
+static void test_ptr_does_not_touch_header(void);
+static void test_first_offset_is_zero(void);
+static void test_set_get_offset(void);
+static void test_offset_position(void);
+static void test_offset_does_not_touch_ptrs(void);
+static void test_set_get_kv(void);
+static void test_set_get_kvs_in_sequence(void);
+static void test_set_kv_sets_next_offset(void);
+static void test_kv_position(void);
+static void test_set_get_empty_val(void);
+static void test_empty_node_size(void);
+static void test_build_leaf(void);
+static void test_build_internal(void);
+static void test_built_node_size(void);
+static void test_copy_entries_into_empty_node(void);
+static void test_copy_entries_after_existing(void);
+static void test_copy_zero_entries(void);
+static void test_leaf_insert_at_start(void);
+static void test_leaf_insert_in_middle(void);
+static void test_leaf_insert_at_end(void);
+static void test_leaf_update(void);
+static void test_leaf_insert_and_update_keep_old_node(void);
+static void test_find_position_existing_keys(void);
+static void test_find_position_missing_keys(void);
+static void test_find_position_empty_node(void);
+static void test_split_not_needed(void);
+static void test_split_in_two(void);
+static void test_split_in_three(void);
+static void test_replace_child_with_one(void);
+static void test_replace_child_with_two(void);
+static void test_replace_child_with_three(void);
+static void test_replace_first_child(void);
+static void test_replace_last_child(void);
+static void test_replace_child_keeps_old_node(void);
+
+static void build_old_node(uint8_t *old);
+static void assert_entry(const uint8_t *node, uint16_t i, const char *key, const char *val);
+static void assert_position(position p, uint16_t index, bool found);
+static slice val_of_size(uint16_t len);
+static void assert_fits_in_page(const uint8_t *node);
+static void build_internal_node(uint8_t *node);
+static void assert_child(const uint8_t *node, uint16_t i, uint64_t id, const char *key);
+
+int main(void) {
+    test_set_get_type();
+    test_set_get_key_count();
+    test_type_and_key_count_are_independent();
+
+    test_set_get_ptr();
+    test_ptr_position();
+    test_ptr_does_not_touch_header();
+
+    test_first_offset_is_zero();
+    test_set_get_offset();
+    test_offset_position();
+    test_offset_does_not_touch_ptrs();
+
+    test_set_get_kv();
+    test_set_get_kvs_in_sequence();
+    test_set_kv_sets_next_offset();
+    test_kv_position();
+    test_set_get_empty_val();
+
+    test_empty_node_size();
+    test_build_leaf();
+    test_build_internal();
+    test_built_node_size();
+
+    test_copy_entries_into_empty_node();
+    test_copy_entries_after_existing();
+    test_copy_zero_entries();
+
+    test_leaf_insert_at_start();
+    test_leaf_insert_in_middle();
+    test_leaf_insert_at_end();
+    test_leaf_update();
+    test_leaf_insert_and_update_keep_old_node();
+
+    test_find_position_existing_keys();
+    test_find_position_missing_keys();
+    test_find_position_empty_node();
+
+    test_split_not_needed();
+    test_split_in_two();
+    test_split_in_three();
+
+    test_replace_child_with_one();
+    test_replace_child_with_two();
+    test_replace_child_with_three();
+    test_replace_first_child();
+    test_replace_last_child();
+    test_replace_child_keeps_old_node();
+
+    printf("ok\n");
+    return 0;
+}
+
 static void test_set_get_type(void) {
     uint8_t node[BTREE_PAGE_SIZE] = {0};
 
@@ -222,15 +326,6 @@ static void test_built_node_size(void) {
                                 + (NODE_KV_SIZES_SIZE + 2 + 2));
 }
 
-static void build_old_node(uint8_t *old) {
-    node_set_type(old, NODE_LEAF);
-    node_set_key_count(old, 3);
-
-    node_set_entry(old, 0, 1, str("a"), str("1"));
-    node_set_entry(old, 1, 2, str("b"), str("22"));
-    node_set_entry(old, 2, 3, str("c"), str("333"));
-}
-
 static void test_copy_entries_into_empty_node(void) {
     uint8_t old[BTREE_PAGE_SIZE] = {0};
     uint8_t new[BTREE_PAGE_SIZE] = {0};
@@ -271,11 +366,6 @@ static void test_copy_zero_entries(void) {
     node_copy_entries(new, 0, old, 0, 0);
 
     assert(memcmp(new, untouched, BTREE_PAGE_SIZE) == 0);
-}
-
-static void assert_entry(const uint8_t *node, uint16_t i, const char *key, const char *val) {
-    assert(slice_compare(node_get_key(node, i), str(key)) == 0);
-    assert(slice_compare(node_get_val(node, i), str(val)) == 0);
 }
 
 static void test_leaf_insert_at_start(void) {
@@ -348,11 +438,6 @@ static void test_leaf_insert_and_update_keep_old_node(void) {
     assert(memcmp(old, before, BTREE_PAGE_SIZE) == 0);
 }
 
-static void assert_position(position p, uint16_t index, bool found) {
-    assert(p.index == index);
-    assert(p.found == found);
-}
-
 static void test_find_position_existing_keys(void) {
     uint8_t node[BTREE_PAGE_SIZE] = {0};
     build_old_node(node);
@@ -377,16 +462,6 @@ static void test_find_position_empty_node(void) {
     node_set_key_count(node, 0);
 
     assert_position(node_find_position(node, str("a")), 0, false);
-}
-
-static uint8_t filler[BTREE_MAX_VAL_SIZE];
-
-static slice val_of_size(uint16_t len) {
-    return (slice){.data = filler, .len = len};
-}
-
-static void assert_fits_in_page(const uint8_t *node) {
-    assert(node_get_size(node) <= BTREE_PAGE_SIZE);
 }
 
 static void test_split_not_needed(void) {
@@ -439,21 +514,6 @@ static void test_split_in_three(void) {
     assert(slice_compare(node_get_key(out[0], 0), str("a")) == 0);
     assert(slice_compare(node_get_key(out[1], 0), str("b")) == 0);
     assert(slice_compare(node_get_key(out[2], 0), str("c")) == 0);
-}
-
-static void build_internal_node(uint8_t *node) {
-    node_set_type(node, NODE_INTERNAL);
-    node_set_key_count(node, 3);
-
-    node_set_entry(node, 0, 5, str(""), (slice){0});
-    node_set_entry(node, 1, 9, str("f"), (slice){0});
-    node_set_entry(node, 2, 2, str("p"), (slice){0});
-}
-
-static void assert_child(const uint8_t *node, uint16_t i, uint64_t id, const char *key) {
-    assert(node_get_ptr(node, i) == id);
-    assert(slice_compare(node_get_key(node, i), str(key)) == 0);
-    assert(node_get_val(node, i).len == 0);
 }
 
 static void test_replace_child_with_one(void) {
@@ -539,56 +599,44 @@ static void test_replace_child_keeps_old_node(void) {
     assert(memcmp(old, before, BTREE_PAGE_SIZE) == 0);
 }
 
-int main(void) {
-    test_set_get_type();
-    test_set_get_key_count();
-    test_type_and_key_count_are_independent();
+static void build_old_node(uint8_t *old) {
+    node_set_type(old, NODE_LEAF);
+    node_set_key_count(old, 3);
 
-    test_set_get_ptr();
-    test_ptr_position();
-    test_ptr_does_not_touch_header();
+    node_set_entry(old, 0, 1, str("a"), str("1"));
+    node_set_entry(old, 1, 2, str("b"), str("22"));
+    node_set_entry(old, 2, 3, str("c"), str("333"));
+}
 
-    test_first_offset_is_zero();
-    test_set_get_offset();
-    test_offset_position();
-    test_offset_does_not_touch_ptrs();
+static void assert_entry(const uint8_t *node, uint16_t i, const char *key, const char *val) {
+    assert(slice_compare(node_get_key(node, i), str(key)) == 0);
+    assert(slice_compare(node_get_val(node, i), str(val)) == 0);
+}
 
-    test_set_get_kv();
-    test_set_get_kvs_in_sequence();
-    test_set_kv_sets_next_offset();
-    test_kv_position();
-    test_set_get_empty_val();
+static void assert_position(position p, uint16_t index, bool found) {
+    assert(p.index == index);
+    assert(p.found == found);
+}
 
-    test_empty_node_size();
-    test_build_leaf();
-    test_build_internal();
-    test_built_node_size();
+static slice val_of_size(uint16_t len) {
+    return (slice){.data = filler, .len = len};
+}
 
-    test_copy_entries_into_empty_node();
-    test_copy_entries_after_existing();
-    test_copy_zero_entries();
+static void assert_fits_in_page(const uint8_t *node) {
+    assert(node_get_size(node) <= BTREE_PAGE_SIZE);
+}
 
-    test_leaf_insert_at_start();
-    test_leaf_insert_in_middle();
-    test_leaf_insert_at_end();
-    test_leaf_update();
-    test_leaf_insert_and_update_keep_old_node();
+static void build_internal_node(uint8_t *node) {
+    node_set_type(node, NODE_INTERNAL);
+    node_set_key_count(node, 3);
 
-    test_find_position_existing_keys();
-    test_find_position_missing_keys();
-    test_find_position_empty_node();
+    node_set_entry(node, 0, 5, str(""), (slice){0});
+    node_set_entry(node, 1, 9, str("f"), (slice){0});
+    node_set_entry(node, 2, 2, str("p"), (slice){0});
+}
 
-    test_split_not_needed();
-    test_split_in_two();
-    test_split_in_three();
-
-    test_replace_child_with_one();
-    test_replace_child_with_two();
-    test_replace_child_with_three();
-    test_replace_first_child();
-    test_replace_last_child();
-    test_replace_child_keeps_old_node();
-
-    printf("ok\n");
-    return 0;
+static void assert_child(const uint8_t *node, uint16_t i, uint64_t id, const char *key) {
+    assert(node_get_ptr(node, i) == id);
+    assert(slice_compare(node_get_key(node, i), str(key)) == 0);
+    assert(node_get_val(node, i).len == 0);
 }

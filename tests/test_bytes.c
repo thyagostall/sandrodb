@@ -4,6 +4,22 @@
 #include <stdint.h>
 #include <stdio.h>
 
+static void test_encode_little_endian_u16(void);
+static void test_decode_little_endian_u16(void);
+static void test_encode_little_endian_u64(void);
+static void test_decode_little_endian_u64(void);
+
+int main(void) {
+    test_encode_little_endian_u16();
+    test_decode_little_endian_u16();
+
+    test_encode_little_endian_u64();
+    test_decode_little_endian_u64();
+
+    printf("ok\n");
+    return 0;
+}
+
 static void test_encode_little_endian_u16(void) {
     uint8_t buf[2];
 
@@ -42,15 +58,4 @@ static void test_decode_little_endian_u64(void) {
 
     assert(get_u64(buf) == 0x0102030405060708);
     assert(get_u64(max) == UINT64_MAX);
-}
-
-int main(void) {
-    test_encode_little_endian_u16();
-    test_decode_little_endian_u16();
-
-    test_encode_little_endian_u64();
-    test_decode_little_endian_u64();
-
-    printf("ok\n");
-    return 0;
 }
