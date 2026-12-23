@@ -6,6 +6,7 @@
 #include "node.h"
 
 static bool key_is_valid(slice key);
+static bool val_is_valid(slice val);
 static uint16_t find_child(const uint8_t *node, slice key);
 static void insert_into(btree *tree, uint8_t *new, const uint8_t *node, slice key, slice val);
 static uint16_t store_split(btree *tree, uint64_t old_id, const uint8_t *node,
@@ -44,9 +45,14 @@ int btree_get(btree *tree, slice key, slice *val) {
     return BTREE_OK;
 }
 
-void btree_insert(btree *tree, slice key, slice val) {
-    assert(key_is_valid(key));
-    assert(val.len <= BTREE_MAX_VAL_SIZE);
+int btree_insert(btree *tree, slice key, slice val) {
+    if (!key_is_valid(key)) {
+        return BTREE_KEY_INVALID;
+    }
+
+    if (!val_is_valid(val)) {
+        return BTREE_VAL_INVALID;
+    }
 
     uint8_t new[2 * BTREE_PAGE_SIZE] = {0};
     insert_into(tree, new, pager_get(tree->pager, tree->root), key, val);
@@ -56,10 +62,15 @@ void btree_insert(btree *tree, slice key, slice val) {
     uint16_t count = store_split(tree, tree->root, new, pieces, children);
 
     tree->root = count == 1 ? children[0].id : store_root(tree, children, count);
+    return BTREE_OK;
 }
 
 static bool key_is_valid(slice key) {
     return key.len > 0 && key.len <= BTREE_MAX_KEY_SIZE;
+}
+
+static bool val_is_valid(slice val) {
+    return val.len <= BTREE_MAX_VAL_SIZE;
 }
 
 static uint16_t find_child(const uint8_t *node, slice key) {

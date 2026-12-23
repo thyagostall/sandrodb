@@ -14,6 +14,8 @@ static void test_insert_several(void);
 static void test_insert_existing_key_updates(void);
 static void test_missing_key(void);
 static void test_get_invalid_key(void);
+static void test_insert_invalid_key(void);
+static void test_insert_invalid_val(void);
 static void test_many_inserts_grow_the_tree(void);
 static void test_large_values(void);
 
@@ -26,6 +28,8 @@ int main(void) {
     test_insert_existing_key_updates();
     test_missing_key();
     test_get_invalid_key();
+    test_insert_invalid_key();
+    test_insert_invalid_val();
 
     test_many_inserts_grow_the_tree();
     test_large_values();
@@ -120,6 +124,37 @@ static void test_get_invalid_key(void) {
 
     assert(btree_get(&tree, str(""), &found) == BTREE_KEY_INVALID);
     assert(btree_get(&tree, (slice){long_key, BTREE_MAX_KEY_SIZE + 1}, &found) == BTREE_KEY_INVALID);
+
+    memory_pager_destroy(&mem);
+}
+
+static void test_insert_invalid_key(void) {
+    static uint8_t long_key[BTREE_MAX_KEY_SIZE + 1];
+    memory_pager mem;
+    btree tree;
+    memory_pager_init(&mem);
+    btree_init(&tree, &mem.base);
+
+    assert(btree_insert(&tree, str(""), str("1")) == BTREE_KEY_INVALID);
+    assert(btree_insert(&tree, (slice){long_key, BTREE_MAX_KEY_SIZE + 1}, str("1")) == BTREE_KEY_INVALID);
+
+    assert(node_get_key_count(pager_get(tree.pager, tree.root)) == 1);
+    assert(node_get_val(pager_get(tree.pager, tree.root), 0).len == 0);
+
+    memory_pager_destroy(&mem);
+}
+
+static void test_insert_invalid_val(void) {
+    static uint8_t long_val[BTREE_MAX_VAL_SIZE + 1];
+    memory_pager mem;
+    btree tree;
+    slice found;
+    memory_pager_init(&mem);
+    btree_init(&tree, &mem.base);
+
+    assert(btree_insert(&tree, str("a"), (slice){long_val, BTREE_MAX_VAL_SIZE + 1}) == BTREE_VAL_INVALID);
+
+    assert(btree_get(&tree, str("a"), &found) == BTREE_NOT_FOUND);
 
     memory_pager_destroy(&mem);
 }
