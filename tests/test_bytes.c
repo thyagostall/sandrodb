@@ -7,7 +7,7 @@
 static void test_encode_little_endian_u16(void) {
     uint8_t buf[2];
 
-    put_u16(buf, 0x1234);
+    set_u16(buf, 0x1234);
 
     assert(buf[0] == 0x34);
     assert(buf[1] == 0x12);
@@ -24,7 +24,7 @@ static void test_decode_little_endian_u16(void) {
 static void test_encode_little_endian_u64(void) {
     uint8_t buf[8];
 
-    put_u64(buf, 0x0102030405060708);
+    set_u64(buf, 0x0102030405060708);
 
     assert(buf[0] == 0x08);
     assert(buf[1] == 0x07);

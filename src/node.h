@@ -34,16 +34,16 @@ static inline uint16_t node_get_type(const uint8_t *node) {
     return get_u16(node + NODE_TYPE_POS);
 }
 
-static inline void node_put_type(uint8_t *node, uint16_t type) {
-    put_u16(node + NODE_TYPE_POS, type);
+static inline void node_set_type(uint8_t *node, uint16_t type) {
+    set_u16(node + NODE_TYPE_POS, type);
 }
 
 static inline uint16_t node_get_key_count(const uint8_t *node) {
     return get_u16(node + NODE_KEY_COUNT_POS);
 }
 
-static inline void node_put_key_count(uint8_t *node, uint16_t count) {
-    put_u16(node + NODE_KEY_COUNT_POS, count);
+static inline void node_set_key_count(uint8_t *node, uint16_t count) {
+    set_u16(node + NODE_KEY_COUNT_POS, count);
 }
 
 static inline uint64_t node_get_ptr(const uint8_t *node, uint16_t i) {
@@ -52,10 +52,10 @@ static inline uint64_t node_get_ptr(const uint8_t *node, uint16_t i) {
     return get_u64(node + NODE_HEADER_SIZE + NODE_POINTER_SIZE * i);
 }
 
-static inline void node_put_ptr(uint8_t *node, uint16_t i, uint64_t page) {
+static inline void node_set_ptr(uint8_t *node, uint16_t i, uint64_t page) {
     assert(i < node_get_key_count(node));
 
-    put_u64(node + NODE_HEADER_SIZE + NODE_POINTER_SIZE * i, page);
+    set_u64(node + NODE_HEADER_SIZE + NODE_POINTER_SIZE * i, page);
 }
 
 static inline int node_offset_pos(const uint8_t *node, uint16_t i) {
@@ -74,8 +74,8 @@ static inline uint16_t node_get_offset(const uint8_t *node, uint16_t i) {
     return get_u16(node + node_offset_pos(node, i));
 }
 
-static inline void node_put_offset(uint8_t *node, uint16_t i, uint16_t offset) {
-    put_u16(node + node_offset_pos(node, i), offset);
+static inline void node_set_offset(uint8_t *node, uint16_t i, uint16_t offset) {
+    set_u16(node + node_offset_pos(node, i), offset);
 }
 
 static inline int node_kv_pos(const uint8_t *node, uint16_t i) {
@@ -103,18 +103,18 @@ static inline slice node_get_val(const uint8_t *node, uint16_t i) {
     return (slice){.data = kv + NODE_KV_SIZES_SIZE + key_len, .len = val_len};
 }
 
-static inline void node_put_kv(uint8_t *node, uint16_t i, slice key, slice val) {
+static inline void node_set_kv(uint8_t *node, uint16_t i, slice key, slice val) {
     assert(i < node_get_key_count(node));
 
     uint8_t *kv = node + node_kv_pos(node, i);
 
-    put_u16(kv + NODE_KV_KEY_LEN_POS, key.len);
-    put_u16(kv + NODE_KV_VAL_LEN_POS, val.len);
-    put_bytes(kv + NODE_KV_SIZES_SIZE, key);
-    put_bytes(kv + NODE_KV_SIZES_SIZE + key.len, val);
+    set_u16(kv + NODE_KV_KEY_LEN_POS, key.len);
+    set_u16(kv + NODE_KV_VAL_LEN_POS, val.len);
+    set_bytes(kv + NODE_KV_SIZES_SIZE, key);
+    set_bytes(kv + NODE_KV_SIZES_SIZE + key.len, val);
 
     uint16_t kv_size = (uint16_t)(NODE_KV_SIZES_SIZE + key.len + val.len);
-    node_put_offset(node, i + 1, (uint16_t)(node_get_offset(node, i) + kv_size));
+    node_set_offset(node, i + 1, (uint16_t)(node_get_offset(node, i) + kv_size));
 }
 
 #endif
