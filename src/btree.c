@@ -129,7 +129,7 @@ static void insert_into(btree *tree, uint8_t *new, const uint8_t *node, slice ke
     child_ref children[3];
     uint16_t count = store_split(tree, child_id, child, pieces, children);
 
-    node_replace_child(new, node, child_index, children, count);
+    node_replace_children(new, node, child_index, 1, children, count);
 }
 
 static uint16_t store_split(btree *tree, uint64_t old_id, const uint8_t *node,

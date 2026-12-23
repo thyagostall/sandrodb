@@ -65,8 +65,8 @@ void leaf_insert(uint8_t *new, const uint8_t *old, uint16_t i, slice key, slice 
 void leaf_update(uint8_t *new, const uint8_t *old, uint16_t i, slice key, slice val);
 void leaf_delete(uint8_t *new, const uint8_t *old, uint16_t i);
 
-void node_replace_child(uint8_t *new, const uint8_t *old, uint16_t child_index,
-                        const child_ref *children, uint16_t count);
+void node_replace_children(uint8_t *new, const uint8_t *old, uint16_t index, uint16_t replaced,
+                           const child_ref *children, uint16_t count);
 
 void node_merge(uint8_t *new, const uint8_t *left, const uint8_t *right);
 

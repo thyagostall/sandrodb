@@ -102,24 +102,25 @@ void leaf_delete(uint8_t *new, const uint8_t *old, uint16_t i) {
     node_copy_entries(new, i, old, (uint16_t)(i + 1), (uint16_t)(old_count - i - 1));
 }
 
-void node_replace_child(uint8_t *new, const uint8_t *old, uint16_t child_index,
-                        const child_ref *children, uint16_t count) {
+void node_replace_children(uint8_t *new, const uint8_t *old, uint16_t index, uint16_t replaced,
+                           const child_ref *children, uint16_t count) {
     uint16_t old_count = node_get_key_count(old);
-    assert(child_index < old_count);
+    assert(replaced > 0);
+    assert(index + replaced <= old_count);
 
-    uint16_t after = (uint16_t)(child_index + 1);
+    uint16_t after = (uint16_t)(index + replaced);
     uint16_t after_count = (uint16_t)(old_count - after);
 
     node_set_type(new, NODE_INTERNAL);
-    node_set_key_count(new, (uint16_t)(old_count - 1 + count));
+    node_set_key_count(new, (uint16_t)(old_count - replaced + count));
 
-    node_copy_entries(new, 0, old, 0, child_index);
+    node_copy_entries(new, 0, old, 0, index);
 
     for (uint16_t k = 0; k < count; k++) {
-        node_set_entry(new, (uint16_t)(child_index + k), children[k].id, children[k].key, (slice){0});
+        node_set_entry(new, (uint16_t)(index + k), children[k].id, children[k].key, (slice){0});
     }
 
-    node_copy_entries(new, (uint16_t)(child_index + count), old, after, after_count);
+    node_copy_entries(new, (uint16_t)(index + count), old, after, after_count);
 }
 
 void node_merge(uint8_t *new, const uint8_t *left, const uint8_t *right) {
