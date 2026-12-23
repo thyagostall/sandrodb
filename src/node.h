@@ -2,9 +2,11 @@
 #define NODE_H
 
 #include <assert.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "bytes.h"
+#include "slice.h"
 
 #define BTREE_PAGE_SIZE    4096
 #define BTREE_MAX_KEY_SIZE 1000
@@ -157,6 +159,29 @@ static inline void leaf_update(uint8_t *new, const uint8_t *old, uint16_t i, sli
     node_copy_entries(new, 0, old, 0, i);
     node_set_entry(new, i, 0, key, val);
     node_copy_entries(new, (uint16_t)(i + 1), old, (uint16_t)(i + 1), (uint16_t)(old_count - i - 1));
+}
+
+typedef struct {
+    uint16_t index;
+    bool found;
+} position;
+
+static inline position node_find_position(const uint8_t *node, slice key) {
+    uint16_t count = node_get_key_count(node);
+
+    for (uint16_t i = 0; i < count; i++) {
+        int cmp = slice_compare(node_get_key(node, i), key);
+
+        if (cmp == 0) {
+            return (position){.index = i, .found = true};
+        }
+
+        if (cmp > 0) {
+            return (position){.index = i, .found = false};
+        }
+    }
+
+    return (position){.index = count, .found = false};
 }
 
 #endif

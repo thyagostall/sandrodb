@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -353,6 +354,37 @@ static void test_leaf_insert_and_update_keep_old_node(void) {
     assert(memcmp(old, before, BTREE_PAGE_SIZE) == 0);
 }
 
+static void assert_position(position p, uint16_t index, bool found) {
+    assert(p.index == index);
+    assert(p.found == found);
+}
+
+static void test_find_position_existing_keys(void) {
+    uint8_t node[BTREE_PAGE_SIZE] = {0};
+    build_old_node(node);
+
+    assert_position(node_find_position(node, str("a")), 0, true);
+    assert_position(node_find_position(node, str("b")), 1, true);
+    assert_position(node_find_position(node, str("c")), 2, true);
+}
+
+static void test_find_position_missing_keys(void) {
+    uint8_t node[BTREE_PAGE_SIZE] = {0};
+    build_old_node(node);
+
+    assert_position(node_find_position(node, str("0")), 0, false);
+    assert_position(node_find_position(node, str("aa")), 1, false);
+    assert_position(node_find_position(node, str("bb")), 2, false);
+    assert_position(node_find_position(node, str("d")), 3, false);
+}
+
+static void test_find_position_empty_node(void) {
+    uint8_t node[BTREE_PAGE_SIZE] = {0};
+    node_set_key_count(node, 0);
+
+    assert_position(node_find_position(node, str("a")), 0, false);
+}
+
 int main(void) {
     test_set_get_type();
     test_set_get_key_count();
@@ -387,6 +419,10 @@ int main(void) {
     test_leaf_insert_at_end();
     test_leaf_update();
     test_leaf_insert_and_update_keep_old_node();
+
+    test_find_position_existing_keys();
+    test_find_position_missing_keys();
+    test_find_position_empty_node();
 
     printf("ok\n");
     return 0;
