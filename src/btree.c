@@ -6,6 +6,11 @@
 
 #include "node.h"
 
+typedef struct {
+    int side;
+    const uint8_t *sibling;
+} merge;
+
 static bool key_is_valid(slice key);
 static bool val_is_valid(slice val);
 static uint16_t find_child(const uint8_t *node, slice key);
@@ -15,6 +20,7 @@ static uint16_t store_split(btree *tree, uint64_t old_id, const uint8_t *node,
                             uint8_t pieces[3][BTREE_PAGE_SIZE], child_ref *children);
 static uint64_t store_root(btree *tree, const child_ref *children, uint16_t count);
 static bool delete_from(btree *tree, uint8_t *new, const uint8_t *node, slice key);
+static merge should_merge(btree *tree, const uint8_t *parent, uint16_t idx, const uint8_t *updated);
 static void store_merged(btree *tree, uint8_t *new, const uint8_t *node, uint16_t index,
                          const uint8_t *left, const uint8_t *right);
 static void shrink_root(btree *tree);
@@ -82,30 +88,6 @@ int btree_delete(btree *tree, slice key) {
     store_new_root(tree, new);
     shrink_root(tree);
     return BTREE_OK;
-}
-
-merge should_merge(btree *tree, const uint8_t *parent, uint16_t idx, const uint8_t *updated) {
-    if (node_get_size(updated) > BTREE_PAGE_SIZE / 4) {
-        return (merge){.side = 0, .sibling = NULL};
-    }
-
-    if (idx > 0) {
-        const uint8_t *left = pager_get(tree->pager, node_get_ptr(parent, (uint16_t)(idx - 1)));
-
-        if (fits_merged(left, updated)) {
-            return (merge){.side = -1, .sibling = left};
-        }
-    }
-
-    if (idx + 1 < node_get_key_count(parent)) {
-        const uint8_t *right = pager_get(tree->pager, node_get_ptr(parent, (uint16_t)(idx + 1)));
-
-        if (fits_merged(updated, right)) {
-            return (merge){.side = +1, .sibling = right};
-        }
-    }
-
-    return (merge){.side = 0, .sibling = NULL};
 }
 
 static bool key_is_valid(slice key) {
@@ -232,6 +214,30 @@ static bool delete_from(btree *tree, uint8_t *new, const uint8_t *node, slice ke
 
     node_replace_children(new, node, child_index, 1, children, count);
     return true;
+}
+
+static merge should_merge(btree *tree, const uint8_t *parent, uint16_t idx, const uint8_t *updated) {
+    if (node_get_size(updated) > BTREE_PAGE_SIZE / 4) {
+        return (merge){.side = 0, .sibling = NULL};
+    }
+
+    if (idx > 0) {
+        const uint8_t *left = pager_get(tree->pager, node_get_ptr(parent, (uint16_t)(idx - 1)));
+
+        if (fits_merged(left, updated)) {
+            return (merge){.side = -1, .sibling = left};
+        }
+    }
+
+    if (idx + 1 < node_get_key_count(parent)) {
+        const uint8_t *right = pager_get(tree->pager, node_get_ptr(parent, (uint16_t)(idx + 1)));
+
+        if (fits_merged(updated, right)) {
+            return (merge){.side = +1, .sibling = right};
+        }
+    }
+
+    return (merge){.side = 0, .sibling = NULL};
 }
 
 static void store_merged(btree *tree, uint8_t *new, const uint8_t *node, uint16_t index,

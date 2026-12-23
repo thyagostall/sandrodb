@@ -1,7 +1,6 @@
 #include "btree.h"
 
 #include <assert.h>
-#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -23,17 +22,8 @@ static void test_delete_existing_key(void);
 static void test_delete_missing_key(void);
 static void test_delete_invalid_key(void);
 static void test_delete_all_keys_shrinks_the_tree(void);
-static void test_should_merge_skips_big_node(void);
-static void test_should_merge_with_left(void);
-static void test_should_merge_with_right_when_left_is_full(void);
-static void test_should_merge_first_child_with_right(void);
-static void test_should_merge_last_child_with_left(void);
-static void test_should_merge_nothing_fits(void);
 
 static void assert_get(btree *tree, const char *key, const char *val);
-static void build_leaf(uint8_t *node, uint16_t count, uint16_t val_len);
-static uint64_t store_leaf(btree *tree, uint16_t count, uint16_t val_len);
-static void build_parent(uint8_t *parent, uint64_t first, uint64_t middle, uint64_t last);
 
 int main(void) {
     test_init_creates_sentinel_leaf();
@@ -52,13 +42,6 @@ int main(void) {
     test_delete_missing_key();
     test_delete_invalid_key();
     test_delete_all_keys_shrinks_the_tree();
-
-    test_should_merge_skips_big_node();
-    test_should_merge_with_left();
-    test_should_merge_with_right_when_left_is_full();
-    test_should_merge_first_child_with_right();
-    test_should_merge_last_child_with_left();
-    test_should_merge_nothing_fits();
 
     printf("ok\n");
     return 0;
@@ -314,143 +297,9 @@ static void test_delete_all_keys_shrinks_the_tree(void) {
     memory_pager_destroy(&mem);
 }
 
-static void test_should_merge_skips_big_node(void) {
-    memory_pager mem;
-    btree tree;
-    uint8_t parent[BTREE_PAGE_SIZE] = {0};
-    uint8_t updated[BTREE_PAGE_SIZE] = {0};
-    memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
 
-    uint64_t left = store_leaf(&tree, 1, 10);
-    uint64_t middle = store_leaf(&tree, 1, 10);
-    uint64_t right = store_leaf(&tree, 1, 10);
-    build_parent(parent, left, middle, right);
-    build_leaf(updated, 1, 1100);
-    assert(node_get_size(updated) > BTREE_PAGE_SIZE / 4);
 
-    merge m = should_merge(&tree, parent, 1, updated);
 
-    assert(m.side == 0);
-    assert(m.sibling == NULL);
-
-    memory_pager_destroy(&mem);
-}
-
-static void test_should_merge_with_left(void) {
-    memory_pager mem;
-    btree tree;
-    uint8_t parent[BTREE_PAGE_SIZE] = {0};
-    uint8_t updated[BTREE_PAGE_SIZE] = {0};
-    memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
-
-    uint64_t left = store_leaf(&tree, 1, 10);
-    uint64_t middle = store_leaf(&tree, 1, 10);
-    uint64_t right = store_leaf(&tree, 1, 10);
-    build_parent(parent, left, middle, right);
-    build_leaf(updated, 1, 1000);
-    assert(node_get_size(updated) <= BTREE_PAGE_SIZE / 4);
-
-    merge m = should_merge(&tree, parent, 1, updated);
-
-    assert(m.side == -1);
-    assert(m.sibling == pager_get(tree.pager, left));
-
-    memory_pager_destroy(&mem);
-}
-
-static void test_should_merge_with_right_when_left_is_full(void) {
-    memory_pager mem;
-    btree tree;
-    uint8_t parent[BTREE_PAGE_SIZE] = {0};
-    uint8_t updated[BTREE_PAGE_SIZE] = {0};
-    memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
-
-    uint64_t left = store_leaf(&tree, 2, 2000);
-    uint64_t middle = store_leaf(&tree, 1, 10);
-    uint64_t right = store_leaf(&tree, 1, 10);
-    build_parent(parent, left, middle, right);
-    build_leaf(updated, 1, 1000);
-    assert(node_get_size(updated) <= BTREE_PAGE_SIZE / 4);
-
-    merge m = should_merge(&tree, parent, 1, updated);
-
-    assert(m.side == +1);
-    assert(m.sibling == pager_get(tree.pager, right));
-
-    memory_pager_destroy(&mem);
-}
-
-static void test_should_merge_first_child_with_right(void) {
-    memory_pager mem;
-    btree tree;
-    uint8_t parent[BTREE_PAGE_SIZE] = {0};
-    uint8_t updated[BTREE_PAGE_SIZE] = {0};
-    memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
-
-    uint64_t left = store_leaf(&tree, 1, 10);
-    uint64_t middle = store_leaf(&tree, 1, 10);
-    uint64_t right = store_leaf(&tree, 1, 10);
-    build_parent(parent, left, middle, right);
-    build_leaf(updated, 1, 1000);
-    assert(node_get_size(updated) <= BTREE_PAGE_SIZE / 4);
-
-    merge m = should_merge(&tree, parent, 0, updated);
-
-    assert(m.side == +1);
-    assert(m.sibling == pager_get(tree.pager, middle));
-
-    memory_pager_destroy(&mem);
-}
-
-static void test_should_merge_last_child_with_left(void) {
-    memory_pager mem;
-    btree tree;
-    uint8_t parent[BTREE_PAGE_SIZE] = {0};
-    uint8_t updated[BTREE_PAGE_SIZE] = {0};
-    memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
-
-    uint64_t left = store_leaf(&tree, 1, 10);
-    uint64_t middle = store_leaf(&tree, 1, 10);
-    uint64_t right = store_leaf(&tree, 1, 10);
-    build_parent(parent, left, middle, right);
-    build_leaf(updated, 1, 1000);
-    assert(node_get_size(updated) <= BTREE_PAGE_SIZE / 4);
-
-    merge m = should_merge(&tree, parent, 2, updated);
-
-    assert(m.side == -1);
-    assert(m.sibling == pager_get(tree.pager, middle));
-
-    memory_pager_destroy(&mem);
-}
-
-static void test_should_merge_nothing_fits(void) {
-    memory_pager mem;
-    btree tree;
-    uint8_t parent[BTREE_PAGE_SIZE] = {0};
-    uint8_t updated[BTREE_PAGE_SIZE] = {0};
-    memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
-
-    uint64_t left = store_leaf(&tree, 2, 2000);
-    uint64_t middle = store_leaf(&tree, 1, 10);
-    uint64_t right = store_leaf(&tree, 2, 2000);
-    build_parent(parent, left, middle, right);
-    build_leaf(updated, 1, 1000);
-    assert(node_get_size(updated) <= BTREE_PAGE_SIZE / 4);
-
-    merge m = should_merge(&tree, parent, 1, updated);
-
-    assert(m.side == 0);
-    assert(m.sibling == NULL);
-
-    memory_pager_destroy(&mem);
-}
 
 static void assert_get(btree *tree, const char *key, const char *val) {
     slice found;
@@ -459,30 +308,4 @@ static void assert_get(btree *tree, const char *key, const char *val) {
     assert(slice_compare(found, str(val)) == 0);
 }
 
-static void build_leaf(uint8_t *node, uint16_t count, uint16_t val_len) {
-    char key[8];
 
-    node_set_type(node, NODE_LEAF);
-    node_set_key_count(node, count);
-
-    for (uint16_t i = 0; i < count; i++) {
-        snprintf(key, sizeof key, "k%u", i);
-        node_set_entry(node, i, 0, str(key), val_of_size(val_len));
-    }
-}
-
-static uint64_t store_leaf(btree *tree, uint16_t count, uint16_t val_len) {
-    uint8_t node[BTREE_PAGE_SIZE] = {0};
-
-    build_leaf(node, count, val_len);
-    return pager_new(tree->pager, node);
-}
-
-static void build_parent(uint8_t *parent, uint64_t first, uint64_t middle, uint64_t last) {
-    node_set_type(parent, NODE_INTERNAL);
-    node_set_key_count(parent, 3);
-
-    node_set_entry(parent, 0, first, str(""), str(""));
-    node_set_entry(parent, 1, middle, str("m"), str(""));
-    node_set_entry(parent, 2, last, str("t"), str(""));
-}
