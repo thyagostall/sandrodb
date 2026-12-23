@@ -135,4 +135,28 @@ static inline void node_copy_entries(uint8_t *new, uint16_t dst, const uint8_t *
     }
 }
 
+static inline void leaf_insert(uint8_t *new, const uint8_t *old, uint16_t i, slice key, slice val) {
+    uint16_t old_count = node_get_key_count(old);
+    assert(i <= old_count);
+
+    node_set_type(new, NODE_LEAF);
+    node_set_key_count(new, (uint16_t)(old_count + 1));
+
+    node_copy_entries(new, 0, old, 0, i);
+    node_set_entry(new, i, 0, key, val);
+    node_copy_entries(new, (uint16_t)(i + 1), old, i, (uint16_t)(old_count - i));
+}
+
+static inline void leaf_update(uint8_t *new, const uint8_t *old, uint16_t i, slice key, slice val) {
+    uint16_t old_count = node_get_key_count(old);
+    assert(i < old_count);
+
+    node_set_type(new, NODE_LEAF);
+    node_set_key_count(new, old_count);
+
+    node_copy_entries(new, 0, old, 0, i);
+    node_set_entry(new, i, 0, key, val);
+    node_copy_entries(new, (uint16_t)(i + 1), old, (uint16_t)(i + 1), (uint16_t)(old_count - i - 1));
+}
+
 #endif

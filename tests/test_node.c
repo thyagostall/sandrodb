@@ -278,6 +278,81 @@ static void test_copy_zero_entries(void) {
     assert(memcmp(new, untouched, BTREE_PAGE_SIZE) == 0);
 }
 
+static void assert_entry(const uint8_t *node, uint16_t i, const char *key, const char *val) {
+    assert(slice_eq(node_get_key(node, i), str(key)));
+    assert(slice_eq(node_get_val(node, i), str(val)));
+}
+
+static void test_leaf_insert_at_start(void) {
+    uint8_t old[BTREE_PAGE_SIZE] = {0};
+    uint8_t new[2 * BTREE_PAGE_SIZE] = {0};
+    build_old_node(old);
+
+    leaf_insert(new, old, 0, str("0"), str("new"));
+
+    assert(node_get_type(new) == NODE_LEAF);
+    assert(node_get_key_count(new) == 4);
+    assert_entry(new, 0, "0", "new");
+    assert_entry(new, 1, "a", "1");
+    assert_entry(new, 2, "b", "22");
+    assert_entry(new, 3, "c", "333");
+}
+
+static void test_leaf_insert_in_middle(void) {
+    uint8_t old[BTREE_PAGE_SIZE] = {0};
+    uint8_t new[2 * BTREE_PAGE_SIZE] = {0};
+    build_old_node(old);
+
+    leaf_insert(new, old, 2, str("bb"), str("new"));
+
+    assert(node_get_key_count(new) == 4);
+    assert_entry(new, 0, "a", "1");
+    assert_entry(new, 1, "b", "22");
+    assert_entry(new, 2, "bb", "new");
+    assert_entry(new, 3, "c", "333");
+}
+
+static void test_leaf_insert_at_end(void) {
+    uint8_t old[BTREE_PAGE_SIZE] = {0};
+    uint8_t new[2 * BTREE_PAGE_SIZE] = {0};
+    build_old_node(old);
+
+    leaf_insert(new, old, 3, str("d"), str("new"));
+
+    assert(node_get_key_count(new) == 4);
+    assert_entry(new, 0, "a", "1");
+    assert_entry(new, 1, "b", "22");
+    assert_entry(new, 2, "c", "333");
+    assert_entry(new, 3, "d", "new");
+}
+
+static void test_leaf_update(void) {
+    uint8_t old[BTREE_PAGE_SIZE] = {0};
+    uint8_t new[2 * BTREE_PAGE_SIZE] = {0};
+    build_old_node(old);
+
+    leaf_update(new, old, 1, str("b"), str("updated"));
+
+    assert(node_get_type(new) == NODE_LEAF);
+    assert(node_get_key_count(new) == 3);
+    assert_entry(new, 0, "a", "1");
+    assert_entry(new, 1, "b", "updated");
+    assert_entry(new, 2, "c", "333");
+}
+
+static void test_leaf_insert_and_update_keep_old_node(void) {
+    uint8_t old[BTREE_PAGE_SIZE] = {0};
+    uint8_t before[BTREE_PAGE_SIZE] = {0};
+    uint8_t new[2 * BTREE_PAGE_SIZE] = {0};
+    build_old_node(old);
+    memcpy(before, old, BTREE_PAGE_SIZE);
+
+    leaf_insert(new, old, 1, str("aa"), str("new"));
+    leaf_update(new, old, 1, str("b"), str("updated"));
+
+    assert(memcmp(old, before, BTREE_PAGE_SIZE) == 0);
+}
+
 int main(void) {
     test_set_get_type();
     test_set_get_key_count();
@@ -306,6 +381,12 @@ int main(void) {
     test_copy_entries_into_empty_node();
     test_copy_entries_after_existing();
     test_copy_zero_entries();
+
+    test_leaf_insert_at_start();
+    test_leaf_insert_in_middle();
+    test_leaf_insert_at_end();
+    test_leaf_update();
+    test_leaf_insert_and_update_keep_old_node();
 
     printf("ok\n");
     return 0;
