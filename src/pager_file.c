@@ -1,9 +1,14 @@
+#define _DEFAULT_SOURCE
+#define _XOPEN_SOURCE 700
+
 #include "pager_file.h"
 
 #include <assert.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 
 #include "node.h"
 
@@ -13,6 +18,7 @@ _Static_assert(FILE_PAGER_FIRST_CHUNK_SIZE % BTREE_PAGE_SIZE == 0,
 static const uint8_t *file_get(pager *p, uint64_t id);
 static uint64_t file_new(pager *p, const uint8_t *node);
 static void file_free(pager *p, uint64_t id);
+static int write_batch(file_pager *f, uint64_t first, uint64_t count);
 static int extend_mapping(file_pager *f, uint64_t size);
 static void grow_temp(file_pager *f);
 
@@ -45,6 +51,28 @@ void file_pager_destroy(file_pager *f) {
     }
 
     free(f->temp);
+}
+
+int file_pager_write(file_pager *f) {
+    if (extend_mapping(f, (f->flushed + f->temp_count) * BTREE_PAGE_SIZE) != 0) {
+        return -1;
+    }
+
+    for (uint64_t first = 0; first < f->temp_count; first += IOV_MAX) {
+        uint64_t count = f->temp_count - first < IOV_MAX ? f->temp_count - first : IOV_MAX;
+
+        if (write_batch(f, first, count) != 0) {
+            return -1;
+        }
+    }
+
+    for (uint64_t i = 0; i < f->temp_count; i++) {
+        free(f->temp[i]);
+    }
+
+    f->flushed += f->temp_count;
+    f->temp_count = 0;
+    return 0;
 }
 
 static const uint8_t *file_get(pager *p, uint64_t id) {
@@ -93,6 +121,41 @@ static uint64_t file_new(pager *p, const uint8_t *node) {
 static void file_free(pager *p, uint64_t id) {
     (void)p;
     (void)id;
+}
+
+static int write_batch(file_pager *f, uint64_t first, uint64_t count) {
+    struct iovec iov[IOV_MAX];
+    struct iovec *next = iov;
+    off_t offset = (off_t)((f->flushed + first) * BTREE_PAGE_SIZE);
+
+    for (uint64_t i = 0; i < count; i++) {
+        iov[i] = (struct iovec){.iov_base = f->temp[first + i], .iov_len = BTREE_PAGE_SIZE};
+    }
+
+    while (count > 0) {
+        ssize_t written = pwritev(f->fd, next, (int)count, offset);
+
+        if (written <= 0) {
+            return -1;
+        }
+
+        offset += written;
+
+        size_t left = (size_t)written;
+
+        while (left > 0 && left >= next->iov_len) {
+            left -= next->iov_len;
+            next++;
+            count--;
+        }
+
+        if (left > 0) {
+            next->iov_base = (uint8_t *)next->iov_base + left;
+            next->iov_len -= left;
+        }
+    }
+
+    return 0;
 }
 
 static int extend_mapping(file_pager *f, uint64_t size) {

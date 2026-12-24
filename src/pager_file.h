@@ -30,5 +30,6 @@ typedef struct {
 
 int file_pager_init(file_pager *f, int fd, uint64_t flushed);
 void file_pager_destroy(file_pager *f);
+int file_pager_write(file_pager *f);
 
 #endif
