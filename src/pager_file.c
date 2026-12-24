@@ -21,6 +21,7 @@ static void file_free(pager *p, uint64_t id);
 static int write_batch(file_pager *f, uint64_t first, uint64_t count);
 static int extend_mapping(file_pager *f, uint64_t size);
 static void grow_temp(file_pager *f);
+static void free_temp_pages(file_pager *f);
 
 static const pager_ops file_ops = {
     .get = file_get,
@@ -46,10 +47,7 @@ void file_pager_destroy(file_pager *f) {
         munmap(f->chunks[i].data, f->chunks[i].size);
     }
 
-    for (uint64_t i = 0; i < f->temp_count; i++) {
-        free(f->temp[i]);
-    }
-
+    free_temp_pages(f);
     free(f->temp);
 }
 
@@ -66,13 +64,14 @@ int file_pager_write(file_pager *f) {
         }
     }
 
-    for (uint64_t i = 0; i < f->temp_count; i++) {
-        free(f->temp[i]);
-    }
-
     f->flushed += f->temp_count;
-    f->temp_count = 0;
+    free_temp_pages(f);
     return 0;
+}
+
+void file_pager_discard(file_pager *f, uint64_t flushed) {
+    free_temp_pages(f);
+    f->flushed = flushed;
 }
 
 static const uint8_t *file_get(pager *p, uint64_t id) {
@@ -192,4 +191,12 @@ static void grow_temp(file_pager *f) {
 
     f->temp = temp;
     f->temp_capacity = capacity;
+}
+
+static void free_temp_pages(file_pager *f) {
+    for (uint64_t i = 0; i < f->temp_count; i++) {
+        free(f->temp[i]);
+    }
+
+    f->temp_count = 0;
 }

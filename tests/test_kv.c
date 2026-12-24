@@ -27,10 +27,15 @@ static void test_meta_page_layout(void);
 static void test_open_rejects_wrong_magic(void);
 static void test_open_rejects_truncated_file(void);
 static void test_open_fails_in_missing_directory(void);
+static void test_failed_set_keeps_old_value(void);
+static void test_set_works_after_failure_clears(void);
+static void test_failed_set_is_gone_after_reopen(void);
 
 static void reset_file(void);
 static void write_meta(const char *magic, uint64_t root, uint64_t flushed);
 static void assert_kv_get(kv *db, const char *key, const char *val);
+static int vassourate_writes(kv *db);
+static void unvassourate_writes(kv *db, int saved_fd);
 
 int main(void) {
     assert(mkdtemp(dir) != NULL);
@@ -47,6 +52,9 @@ int main(void) {
     test_open_rejects_wrong_magic();
     test_open_rejects_truncated_file();
     test_open_fails_in_missing_directory();
+    test_failed_set_keeps_old_value();
+    test_set_works_after_failure_clears();
+    test_failed_set_is_gone_after_reopen();
 
     reset_file();
     rmdir(dir);
@@ -215,6 +223,61 @@ static void test_open_fails_in_missing_directory(void) {
     assert(kv_open(&db, "/tmp/sandrodb-missing-dir/db") == KV_IO_ERROR);
 }
 
+static void test_failed_set_keeps_old_value(void) {
+    kv db;
+
+    reset_file();
+    assert(kv_open(&db, path) == KV_OK);
+    assert(kv_set(&db, str("a"), str("1")) == KV_OK);
+    int saved_fd = vassourate_writes(&db);
+
+    assert(kv_set(&db, str("a"), str("2")) == KV_IO_ERROR);
+
+    assert_kv_get(&db, "a", "1");
+
+    unvassourate_writes(&db, saved_fd);
+    kv_close(&db);
+}
+
+static void test_set_works_after_failure_clears(void) {
+    kv db;
+
+    reset_file();
+    assert(kv_open(&db, path) == KV_OK);
+    assert(kv_set(&db, str("a"), str("1")) == KV_OK);
+    int saved_fd = vassourate_writes(&db);
+    assert(kv_set(&db, str("a"), str("2")) == KV_IO_ERROR);
+    unvassourate_writes(&db, saved_fd);
+
+    assert(kv_set(&db, str("a"), str("2")) == KV_OK);
+
+    assert_kv_get(&db, "a", "2");
+
+    kv_close(&db);
+}
+
+static void test_failed_set_is_gone_after_reopen(void) {
+    kv db;
+    slice found;
+
+    reset_file();
+    assert(kv_open(&db, path) == KV_OK);
+    assert(kv_set(&db, str("a"), str("1")) == KV_OK);
+    int saved_fd = vassourate_writes(&db);
+    assert(kv_set(&db, str("b"), str("2")) == KV_IO_ERROR);
+    unvassourate_writes(&db, saved_fd);
+    assert(kv_set(&db, str("c"), str("3")) == KV_OK);
+    kv_close(&db);
+
+    assert(kv_open(&db, path) == KV_OK);
+
+    assert_kv_get(&db, "a", "1");
+    assert(kv_get(&db, str("b"), &found) == KV_NOT_FOUND);
+    assert_kv_get(&db, "c", "3");
+
+    kv_close(&db);
+}
+
 static void reset_file(void) {
     unlink(path);
 }
@@ -239,4 +302,20 @@ static void assert_kv_get(kv *db, const char *key, const char *val) {
 
     assert(kv_get(db, str(key), &found) == KV_OK);
     assert(slice_compare(found, str(val)) == 0);
+}
+
+static int vassourate_writes(kv *db) {
+    int saved_fd = dup(db->fd);
+    int read_only_fd = open(path, O_RDONLY);
+
+    assert(saved_fd >= 0 && read_only_fd >= 0);
+    assert(dup2(read_only_fd, db->fd) == db->fd);
+
+    close(read_only_fd);
+    return saved_fd;
+}
+
+static void unvassourate_writes(kv *db, int saved_fd) {
+    assert(dup2(saved_fd, db->fd) == db->fd);
+    close(saved_fd);
 }

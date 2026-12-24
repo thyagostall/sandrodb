@@ -10,10 +10,19 @@
 #include "bytes.h"
 #include "node.h"
 
+typedef struct {
+    uint64_t root;
+    uint64_t flushed;
+} meta;
+
 static int open_file_synced(const char *path);
 static int read_meta(int fd, uint64_t file_size, uint64_t *root, uint64_t *flushed);
+static meta current_meta(const kv *db);
+static int commit_or_revert(kv *db, meta before);
+static void revert(kv *db, meta before);
 static int commit(kv *db);
-static void encode_meta(const kv *db, uint8_t meta[KV_META_SIZE]);
+static int write_meta(int fd, meta m);
+static void encode_meta(meta m, uint8_t page[KV_META_SIZE]);
 static char *copy_string(const char *s);
 
 int kv_open(kv *db, const char *path) {
@@ -22,6 +31,7 @@ int kv_open(kv *db, const char *path) {
     uint64_t flushed = 1;
 
     db->fd = open_file_synced(path);
+    db->failed = false;
 
     if (db->fd < 0) {
         return KV_IO_ERROR;
@@ -61,23 +71,25 @@ int kv_get(kv *db, slice key, slice *val) {
 }
 
 int kv_set(kv *db, slice key, slice val) {
+    meta before = current_meta(db);
     int status = btree_insert(&db->tree, key, val);
 
     if (status != BTREE_OK) {
         return status;
     }
 
-    return commit(db);
+    return commit_or_revert(db, before);
 }
 
 int kv_del(kv *db, slice key) {
+    meta before = current_meta(db);
     int status = btree_delete(&db->tree, key);
 
     if (status != BTREE_OK) {
         return status;
     }
 
-    return commit(db);
+    return commit_or_revert(db, before);
 }
 
 void kv_close(kv *db) {
@@ -131,9 +143,35 @@ static int read_meta(int fd, uint64_t file_size, uint64_t *root, uint64_t *flush
     return KV_OK;
 }
 
-static int commit(kv *db) {
-    uint8_t meta[KV_META_SIZE];
+static meta current_meta(const kv *db) {
+    return (meta){.root = db->tree.root, .flushed = db->pager.flushed};
+}
 
+static int commit_or_revert(kv *db, meta before) {
+    if (db->failed) {
+        if (write_meta(db->fd, before) != 0) {
+            revert(db, before);
+            return KV_IO_ERROR;
+        }
+
+        db->failed = false;
+    }
+
+    if (commit(db) != KV_OK) {
+        revert(db, before);
+        db->failed = true;
+        return KV_IO_ERROR;
+    }
+
+    return KV_OK;
+}
+
+static void revert(kv *db, meta before) {
+    file_pager_discard(&db->pager, before.flushed);
+    db->tree.root = before.root;
+}
+
+static int commit(kv *db) {
     if (file_pager_write(&db->pager) != 0) {
         return KV_IO_ERROR;
     }
@@ -142,24 +180,30 @@ static int commit(kv *db) {
         return KV_IO_ERROR;
     }
 
-    encode_meta(db, meta);
-
-    if (pwrite(db->fd, meta, KV_META_SIZE, 0) != KV_META_SIZE) {
-        return KV_IO_ERROR;
-    }
-
-    if (fsync(db->fd) != 0) {
+    if (write_meta(db->fd, current_meta(db)) != 0) {
         return KV_IO_ERROR;
     }
 
     return KV_OK;
 }
 
-static void encode_meta(const kv *db, uint8_t meta[KV_META_SIZE]) {
-    memcpy(meta, KV_MAGIC, KV_MAGIC_SIZE);
-    set_u64(meta + 8, KV_FORMAT_VERSION);
-    set_u64(meta + 16, db->tree.root);
-    set_u64(meta + 24, db->pager.flushed);
+static int write_meta(int fd, meta m) {
+    uint8_t page[KV_META_SIZE];
+
+    encode_meta(m, page);
+
+    if (pwrite(fd, page, KV_META_SIZE, 0) != KV_META_SIZE) {
+        return -1;
+    }
+
+    return fsync(fd);
+}
+
+static void encode_meta(meta m, uint8_t page[KV_META_SIZE]) {
+    memcpy(page, KV_MAGIC, KV_MAGIC_SIZE);
+    set_u64(page + 8, KV_FORMAT_VERSION);
+    set_u64(page + 16, m.root);
+    set_u64(page + 24, m.flushed);
 }
 
 static char *copy_string(const char *s) {

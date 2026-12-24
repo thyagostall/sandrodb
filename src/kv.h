@@ -1,6 +1,7 @@
 #ifndef KV_H
 #define KV_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "btree.h"
@@ -16,6 +17,7 @@ typedef struct {
     int fd;
     file_pager pager;
     btree tree;
+    bool failed;
 } kv;
 
 enum {
