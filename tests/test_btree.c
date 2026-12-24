@@ -51,10 +51,7 @@ static void test_init_creates_sentinel_leaf(void) {
 
     btree_create(&tree, &mem.base);
 
-    const uint8_t *root = pager_get(tree.pager, tree.root);
-    assert(node_get_type(root) == NODE_LEAF);
-    assert(node_get_key_count(root) == 1);
-    assert(node_get_key(root, 0).len == 0);
+    assert_tree_empty(&tree);
 
     memory_pager_destroy(&mem);
 }
@@ -144,8 +141,7 @@ static void test_insert_invalid_key(void) {
     assert(btree_insert(&tree, str(""), str("1")) == BTREE_KEY_INVALID);
     assert(btree_insert(&tree, (slice){long_key, BTREE_MAX_KEY_SIZE + 1}, str("1")) == BTREE_KEY_INVALID);
 
-    assert(node_get_key_count(pager_get(tree.pager, tree.root)) == 1);
-    assert(node_get_val(pager_get(tree.pager, tree.root), 0).len == 0);
+    assert_tree_empty(&tree);
 
     memory_pager_destroy(&mem);
 }

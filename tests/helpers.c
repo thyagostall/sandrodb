@@ -68,6 +68,7 @@ void assert_tree_empty(btree *tree) {
     assert(node_get_type(root) == NODE_LEAF);
     assert(node_get_key_count(root) == 1);
     assert(node_get_key(root, 0).len == 0);
+    assert(node_get_val(root, 0).len == 0);
 }
 
 void assert_tree_matches(btree *tree, const memory_pager *mem, const entry *expected, size_t count) {

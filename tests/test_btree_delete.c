@@ -109,7 +109,7 @@ static void test_delete_invalid_key(void) {
     assert(btree_delete(&tree, str("")) == BTREE_KEY_INVALID);
     assert(btree_delete(&tree, (slice){long_key, BTREE_MAX_KEY_SIZE + 1}) == BTREE_KEY_INVALID);
 
-    assert(node_get_key_count(pager_get(tree.pager, tree.root)) == 1);
+    assert_tree_empty(&tree);
 
     memory_pager_destroy(&mem);
 }
@@ -134,10 +134,7 @@ static void test_delete_all_keys_shrinks_tree(void) {
         assert(btree_delete(&tree, str(key)) == BTREE_OK);
     }
 
-    const uint8_t *root = pager_get(tree.pager, tree.root);
-    assert(node_get_type(root) == NODE_LEAF);
-    assert(node_get_key_count(root) == 1);
-    assert(node_get_key(root, 0).len == 0);
+    assert_tree_empty(&tree);
 
     for (int i = 0; i < 2000; i++) {
         snprintf(key, sizeof key, "key%05d", i);
