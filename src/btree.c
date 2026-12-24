@@ -26,7 +26,7 @@ static void store_merged(btree *tree, uint8_t *new, const uint8_t *node, uint16_
 static void shrink_root(btree *tree);
 static bool fits_merged(const uint8_t *a, const uint8_t *b);
 
-void btree_init(btree *tree, pager *pager) {
+void btree_create(btree *tree, pager *pager) {
     uint8_t leaf[BTREE_PAGE_SIZE] = {0};
 
     node_set_type(leaf, NODE_LEAF);

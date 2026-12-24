@@ -69,7 +69,7 @@ static void test_delete_existing_key(void) {
     btree tree;
     slice found;
     memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
     assert(btree_insert(&tree, str("a"), str("1")) == BTREE_OK);
     assert(btree_insert(&tree, str("b"), str("2")) == BTREE_OK);
     assert(btree_insert(&tree, str("c"), str("3")) == BTREE_OK);
@@ -88,7 +88,7 @@ static void test_delete_missing_key(void) {
     memory_pager mem;
     btree tree;
     memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
     assert(btree_insert(&tree, str("a"), str("1")) == BTREE_OK);
 
     assert(btree_delete(&tree, str("z")) == BTREE_NOT_FOUND);
@@ -104,7 +104,7 @@ static void test_delete_invalid_key(void) {
     memory_pager mem;
     btree tree;
     memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
 
     assert(btree_delete(&tree, str("")) == BTREE_KEY_INVALID);
     assert(btree_delete(&tree, (slice){long_key, BTREE_MAX_KEY_SIZE + 1}) == BTREE_KEY_INVALID);
@@ -120,7 +120,7 @@ static void test_delete_all_keys_shrinks_tree(void) {
     slice found;
     char key[16];
     memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
 
     for (int i = 0; i < 2000; i++) {
         snprintf(key, sizeof key, "key%05d", i);
@@ -154,7 +154,7 @@ static void test_delete_missing_key_in_deep_tree(void) {
     btree tree;
 
     memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
 
     insert_numbered(&tree);
 
@@ -173,7 +173,7 @@ static void test_delete_descending_merges_left(void) {
     btree tree;
 
     memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
 
     insert_numbered(&tree);
 
@@ -200,7 +200,7 @@ static void test_delete_first_key_of_leaf(void) {
     btree tree;
 
     memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
 
     insert_numbered(&tree);
 
@@ -224,7 +224,7 @@ static void test_delete_then_reinsert(void) {
     btree tree;
 
     memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
 
     insert_numbered(&tree);
 
@@ -241,7 +241,7 @@ static void test_delete_long_keys_ascending(void) {
     btree tree;
 
     memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
 
     insert_long_keys(&tree);
 
@@ -266,7 +266,7 @@ static void test_delete_long_keys_descending(void) {
     btree tree;
 
     memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
 
     insert_long_keys(&tree);
 

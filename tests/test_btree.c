@@ -49,7 +49,7 @@ static void test_init_creates_sentinel_leaf(void) {
     btree tree;
     memory_pager_init(&mem);
 
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
 
     const uint8_t *root = pager_get(tree.pager, tree.root);
     assert(node_get_type(root) == NODE_LEAF);
@@ -63,7 +63,7 @@ static void test_first_insert(void) {
     memory_pager mem;
     btree tree;
     memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
 
     assert(btree_insert(&tree, str("a"), str("1")) == BTREE_OK);
 
@@ -77,7 +77,7 @@ static void test_insert_several(void) {
     memory_pager mem;
     btree tree;
     memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
 
     assert(btree_insert(&tree, str("b"), str("2")) == BTREE_OK);
     assert(btree_insert(&tree, str("a"), str("1")) == BTREE_OK);
@@ -94,7 +94,7 @@ static void test_insert_existing_key_updates(void) {
     memory_pager mem;
     btree tree;
     memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
 
     assert(btree_insert(&tree, str("a"), str("1")) == BTREE_OK);
     assert(btree_insert(&tree, str("a"), str("updated")) == BTREE_OK);
@@ -110,7 +110,7 @@ static void test_missing_key(void) {
     btree tree;
     slice found;
     memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
 
     assert(btree_insert(&tree, str("b"), str("2")) == BTREE_OK);
 
@@ -126,7 +126,7 @@ static void test_get_invalid_key(void) {
     btree tree;
     slice found;
     memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
 
     assert(btree_get(&tree, str(""), &found) == BTREE_KEY_INVALID);
     assert(btree_get(&tree, (slice){long_key, BTREE_MAX_KEY_SIZE + 1}, &found) == BTREE_KEY_INVALID);
@@ -139,7 +139,7 @@ static void test_insert_invalid_key(void) {
     memory_pager mem;
     btree tree;
     memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
 
     assert(btree_insert(&tree, str(""), str("1")) == BTREE_KEY_INVALID);
     assert(btree_insert(&tree, (slice){long_key, BTREE_MAX_KEY_SIZE + 1}, str("1")) == BTREE_KEY_INVALID);
@@ -156,7 +156,7 @@ static void test_insert_invalid_val(void) {
     btree tree;
     slice found;
     memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
 
     assert(btree_insert(&tree, str("a"), (slice){long_val, BTREE_MAX_VAL_SIZE + 1}) == BTREE_VAL_INVALID);
 
@@ -171,7 +171,7 @@ static void test_many_inserts_grow_tree(void) {
     char key[16];
     char val[16];
     memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
 
     for (int i = 0; i < 2000; i++) {
         snprintf(key, sizeof key, "key%05d", i);
@@ -197,7 +197,7 @@ static void test_large_values(void) {
     slice found;
     char key[16];
     memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
 
     for (int i = 0; i < 20; i++) {
         snprintf(key, sizeof key, "big%02d", i);
@@ -219,7 +219,7 @@ static void test_insert_max_key_and_val(void) {
     btree tree;
 
     memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
 
     entry entry = {long_key(key, 1), val_of_size(BTREE_MAX_VAL_SIZE)};
 
@@ -239,7 +239,7 @@ static void test_update_grows_value_and_splits(void) {
     btree tree;
 
     memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
 
     assert(btree_insert(&tree, str("a"), val_of_size(2000)) == BTREE_OK);
     assert(btree_insert(&tree, str("b"), val_of_size(10)) == BTREE_OK);
@@ -264,7 +264,7 @@ static void test_insert_splits_in_three(void) {
     btree tree;
 
     memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
 
     assert(btree_insert(&tree, str("a"), val_of_size(2000)) == BTREE_OK);
     assert(btree_insert(&tree, str("c"), val_of_size(2000)) == BTREE_OK);
@@ -286,7 +286,7 @@ static void test_long_keys_grow_tree_to_height_three(void) {
     btree tree;
 
     memory_pager_init(&mem);
-    btree_init(&tree, &mem.base);
+    btree_create(&tree, &mem.base);
 
     for (int i = 0; i < 60; i++) {
         expected[i] = (entry){long_key(keys[i], i), str("")};
