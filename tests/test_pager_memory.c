@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "helpers.h"
 #include "node.h"
 
 static void test_ids_start_at_one(void);
@@ -12,8 +13,6 @@ static void test_get_returns_stored_page(void);
 static void test_new_copies_page(void);
 static void test_free_keeps_other_pages(void);
 static void test_many_pages(void);
-
-static void make_page(uint8_t *page, uint8_t marker);
 
 int main(void) {
     test_ids_start_at_one();
@@ -30,7 +29,7 @@ static void test_ids_start_at_one(void) {
     memory_pager mem;
     uint8_t page[BTREE_PAGE_SIZE];
     memory_pager_init(&mem);
-    make_page(page, 1);
+    make_page(page, 0xAA);
 
     uint64_t first = pager_new(&mem.base, page);
     uint64_t second = pager_new(&mem.base, page);
@@ -45,7 +44,7 @@ static void test_get_returns_stored_page(void) {
     memory_pager mem;
     uint8_t page[BTREE_PAGE_SIZE];
     memory_pager_init(&mem);
-    make_page(page, 42);
+    make_page(page, 0xAA);
 
     uint64_t id = pager_new(&mem.base, page);
 
@@ -58,12 +57,12 @@ static void test_new_copies_page(void) {
     memory_pager mem;
     uint8_t page[BTREE_PAGE_SIZE];
     memory_pager_init(&mem);
-    make_page(page, 1);
+    make_page(page, 0xAA);
 
     uint64_t id = pager_new(&mem.base, page);
-    make_page(page, 2);
+    make_page(page, 0xBB);
 
-    assert(pager_get(&mem.base, id)[BTREE_PAGE_SIZE - 1] == 1);
+    assert(pager_get(&mem.base, id)[BTREE_PAGE_SIZE - 1] == 0xAA);
 
     memory_pager_destroy(&mem);
 }
@@ -73,14 +72,14 @@ static void test_free_keeps_other_pages(void) {
     uint8_t first_page[BTREE_PAGE_SIZE];
     uint8_t second_page[BTREE_PAGE_SIZE];
     memory_pager_init(&mem);
-    make_page(first_page, 1);
-    make_page(second_page, 2);
+    make_page(first_page, 0xAA);
+    make_page(second_page, 0xBB);
 
     uint64_t first = pager_new(&mem.base, first_page);
     uint64_t second = pager_new(&mem.base, second_page);
     pager_free(&mem.base, first);
 
-    assert(pager_get(&mem.base, second)[BTREE_PAGE_SIZE - 1] == 2);
+    assert(pager_get(&mem.base, second)[BTREE_PAGE_SIZE - 1] == 0xBB);
 
     memory_pager_destroy(&mem);
 }
@@ -100,10 +99,4 @@ static void test_many_pages(void) {
     }
 
     memory_pager_destroy(&mem);
-}
-
-static void make_page(uint8_t *page, uint8_t marker) {
-    memset(page, 0, BTREE_PAGE_SIZE);
-    node_set_type(page, NODE_LEAF);
-    page[BTREE_PAGE_SIZE - 1] = marker;
 }

@@ -37,6 +37,12 @@ slice long_key(char buf[BTREE_MAX_KEY_SIZE], int i) {
     return (slice){.data = (const uint8_t *)buf, .len = BTREE_MAX_KEY_SIZE};
 }
 
+void make_page(uint8_t *page, uint8_t marker) {
+    memset(page, 0, BTREE_PAGE_SIZE);
+    node_set_type(page, NODE_LEAF);
+    page[BTREE_PAGE_SIZE - 1] = marker;
+}
+
 int tree_height(btree *tree) {
     const uint8_t *node = pager_get(tree->pager, tree->root);
     int height = 1;
