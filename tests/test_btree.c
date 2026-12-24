@@ -221,7 +221,7 @@ static void test_insert_max_key_and_val(void) {
     memory_pager_init(&mem);
     btree_init(&tree, &mem.base);
 
-    kv entry = {long_key(key, 1), val_of_size(BTREE_MAX_VAL_SIZE)};
+    entry entry = {long_key(key, 1), val_of_size(BTREE_MAX_VAL_SIZE)};
 
     assert(btree_insert(&tree, entry.key, entry.val) == BTREE_OK);
 
@@ -231,7 +231,7 @@ static void test_insert_max_key_and_val(void) {
 }
 
 static void test_update_grows_value_and_splits(void) {
-    kv expected[] = {
+    entry expected[] = {
         {str("a"), val_of_size(2000)},
         {str("b"), val_of_size(3000)},
     };
@@ -255,7 +255,7 @@ static void test_update_grows_value_and_splits(void) {
 }
 
 static void test_insert_splits_in_three(void) {
-    kv expected[] = {
+    entry expected[] = {
         {str("a"), val_of_size(2000)},
         {str("b"), val_of_size(3000)},
         {str("c"), val_of_size(2000)},
@@ -281,7 +281,7 @@ static void test_insert_splits_in_three(void) {
 
 static void test_long_keys_grow_tree_to_height_three(void) {
     static char keys[60][BTREE_MAX_KEY_SIZE];
-    static kv expected[60];
+    static entry expected[60];
     memory_pager mem;
     btree tree;
 
@@ -289,7 +289,7 @@ static void test_long_keys_grow_tree_to_height_three(void) {
     btree_init(&tree, &mem.base);
 
     for (int i = 0; i < 60; i++) {
-        expected[i] = (kv){long_key(keys[i], i), str("")};
+        expected[i] = (entry){long_key(keys[i], i), str("")};
 
         assert(btree_insert(&tree, expected[i].key, expected[i].val) == BTREE_OK);
     }

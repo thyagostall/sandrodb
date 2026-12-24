@@ -12,7 +12,7 @@
 typedef struct {
     slice key;
     slice val;
-} kv;
+} entry;
 
 slice str(const char *s);
 slice val_of_size(uint16_t len);
@@ -20,6 +20,6 @@ slice long_key(char buf[BTREE_MAX_KEY_SIZE], int i);
 void make_page(uint8_t *page, uint8_t marker);
 int tree_height(btree *tree);
 void assert_get(btree *tree, const char *key, const char *val);
-void assert_tree_matches(btree *tree, const memory_pager *mem, const kv *expected, size_t count);
+void assert_tree_matches(btree *tree, const memory_pager *mem, const entry *expected, size_t count);
 
 #endif

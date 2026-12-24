@@ -10,7 +10,7 @@ static uint8_t zero_bytes[BTREE_MAX_VAL_SIZE];
 
 typedef struct {
     btree *tree;
-    const kv *expected;
+    const entry *expected;
     size_t expected_count;
     size_t next;
     int leaf_depth;
@@ -62,7 +62,7 @@ void assert_get(btree *tree, const char *key, const char *val) {
     assert(slice_compare(found, str(val)) == 0);
 }
 
-void assert_tree_matches(btree *tree, const memory_pager *mem, const kv *expected, size_t count) {
+void assert_tree_matches(btree *tree, const memory_pager *mem, const entry *expected, size_t count) {
     tree_walk walk = {.tree = tree, .expected = expected, .expected_count = count, .leaf_depth = -1};
     const uint8_t *root = pager_get(tree->pager, tree->root);
 

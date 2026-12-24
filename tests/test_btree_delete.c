@@ -14,11 +14,11 @@ enum { NUMBERED = 2000, LONG = 60 };
 
 static char numbered_keys[NUMBERED][16];
 static char numbered_vals[NUMBERED][16];
-static kv numbered[NUMBERED];
+static entry numbered[NUMBERED];
 static char long_keys[LONG][BTREE_MAX_KEY_SIZE];
-static kv long_kvs[LONG];
+static entry long_kvs[LONG];
 static char growing_keys[5][BTREE_MAX_KEY_SIZE];
-static kv growing_kvs[5];
+static entry growing_kvs[5];
 
 static void test_delete_existing_key(void);
 static void test_delete_missing_key(void);
@@ -40,7 +40,7 @@ static void insert_numbered(btree *tree);
 static void insert_long_keys(btree *tree);
 static void store_growing_key_leaves(memory_pager *mem, uint64_t leaves[5]);
 static uint64_t store_sentinel_leaf(memory_pager *mem);
-static uint64_t store_leaf(memory_pager *mem, const kv *kvs, uint16_t count);
+static uint64_t store_leaf(memory_pager *mem, const entry *kvs, uint16_t count);
 static uint64_t store_internal(memory_pager *mem, const uint64_t *children, uint16_t count);
 
 int main(void) {
@@ -79,7 +79,7 @@ static void test_delete_existing_key(void) {
     assert(btree_get(&tree, str("b"), &found) == BTREE_NOT_FOUND);
     assert_get(&tree, "a", "1");
     assert_get(&tree, "c", "3");
-    assert_tree_matches(&tree, &mem, (kv[]){{str("a"), str("1")}, {str("c"), str("3")}}, 2);
+    assert_tree_matches(&tree, &mem, (entry[]){{str("a"), str("1")}, {str("c"), str("3")}}, 2);
 
     memory_pager_destroy(&mem);
 }
@@ -94,7 +94,7 @@ static void test_delete_missing_key(void) {
     assert(btree_delete(&tree, str("z")) == BTREE_NOT_FOUND);
 
     assert_get(&tree, "a", "1");
-    assert_tree_matches(&tree, &mem, (kv[]){{str("a"), str("1")}}, 1);
+    assert_tree_matches(&tree, &mem, (entry[]){{str("a"), str("1")}}, 1);
 
     memory_pager_destroy(&mem);
 }
@@ -194,7 +194,7 @@ static void test_delete_descending_merges_left(void) {
 }
 
 static void test_delete_first_key_of_leaf(void) {
-    static kv expected[NUMBERED - 1];
+    static entry expected[NUMBERED - 1];
     char first[16] = {0};
     memory_pager mem;
     btree tree;
@@ -292,7 +292,7 @@ static void test_delete_empties_only_child_and_shrinks_two_levels(void) {
     memory_pager_init(&mem);
 
     uint64_t left = store_internal(&mem, (uint64_t[]){store_sentinel_leaf(&mem)}, 1);
-    uint64_t only_child = store_leaf(&mem, (kv[]){{str("m"), str("1")}}, 1);
+    uint64_t only_child = store_leaf(&mem, (entry[]){{str("m"), str("1")}}, 1);
     uint64_t right = store_internal(&mem, (uint64_t[]){only_child}, 1);
     btree tree = {.pager = &mem.base, .root = store_internal(&mem, (uint64_t[]){left, right}, 2)};
 
@@ -305,10 +305,10 @@ static void test_delete_empties_only_child_and_shrinks_two_levels(void) {
 }
 
 static void test_delete_keeps_middle_child_between_full_siblings(void) {
-    kv left[] = {{str(""), str("")}, {str("a"), val_of_size(3000)}, {str("a2"), val_of_size(200)}};
-    kv middle[] = {{str("b"), val_of_size(900)}, {str("b2"), val_of_size(10)}};
-    kv right[] = {{str("c"), val_of_size(3000)}, {str("c2"), val_of_size(200)}};
-    kv expected[] = {left[1], left[2], middle[0], right[0], right[1]};
+    entry left[] = {{str(""), str("")}, {str("a"), val_of_size(3000)}, {str("a2"), val_of_size(200)}};
+    entry middle[] = {{str("b"), val_of_size(900)}, {str("b2"), val_of_size(10)}};
+    entry right[] = {{str("c"), val_of_size(3000)}, {str("c2"), val_of_size(200)}};
+    entry expected[] = {left[1], left[2], middle[0], right[0], right[1]};
     memory_pager mem;
 
     memory_pager_init(&mem);
@@ -325,9 +325,9 @@ static void test_delete_keeps_middle_child_between_full_siblings(void) {
 }
 
 static void test_delete_keeps_last_child_next_to_full_left_sibling(void) {
-    kv left[] = {{str(""), str("")}, {str("a"), val_of_size(3000)}, {str("a2"), val_of_size(200)}};
-    kv last[] = {{str("b"), val_of_size(900)}, {str("b2"), val_of_size(10)}};
-    kv expected[] = {left[1], left[2], last[0]};
+    entry left[] = {{str(""), str("")}, {str("a"), val_of_size(3000)}, {str("a2"), val_of_size(200)}};
+    entry last[] = {{str("b"), val_of_size(900)}, {str("b2"), val_of_size(10)}};
+    entry expected[] = {left[1], left[2], last[0]};
     memory_pager mem;
 
     memory_pager_init(&mem);
@@ -387,7 +387,7 @@ static void insert_numbered(btree *tree) {
     for (int i = 0; i < NUMBERED; i++) {
         snprintf(numbered_keys[i], sizeof numbered_keys[i], "key%05d", i);
         snprintf(numbered_vals[i], sizeof numbered_vals[i], "val%05d", i);
-        numbered[i] = (kv){str(numbered_keys[i]), str(numbered_vals[i])};
+        numbered[i] = (entry){str(numbered_keys[i]), str(numbered_vals[i])};
 
         assert(btree_insert(tree, numbered[i].key, numbered[i].val) == BTREE_OK);
     }
@@ -395,7 +395,7 @@ static void insert_numbered(btree *tree) {
 
 static void insert_long_keys(btree *tree) {
     for (int i = 0; i < LONG; i++) {
-        long_kvs[i] = (kv){long_key(long_keys[i], i), str("")};
+        long_kvs[i] = (entry){long_key(long_keys[i], i), str("")};
 
         assert(btree_insert(tree, long_kvs[i].key, long_kvs[i].val) == BTREE_OK);
     }
@@ -405,11 +405,11 @@ static void insert_long_keys(btree *tree) {
 
 static void store_growing_key_leaves(memory_pager *mem, uint64_t leaves[5]) {
     for (int i = 0; i < 5; i++) {
-        growing_kvs[i] = (kv){long_key(growing_keys[i], i + 1), str("")};
+        growing_kvs[i] = (entry){long_key(growing_keys[i], i + 1), str("")};
     }
 
     growing_kvs[0].val = val_of_size(100);
-    leaves[0] = store_leaf(mem, (kv[]){{str("00001"), str("1")}, growing_kvs[0]}, 2);
+    leaves[0] = store_leaf(mem, (entry[]){{str("00001"), str("1")}, growing_kvs[0]}, 2);
 
     for (int i = 1; i < 5; i++) {
         leaves[i] = store_leaf(mem, &growing_kvs[i], 1);
@@ -417,10 +417,10 @@ static void store_growing_key_leaves(memory_pager *mem, uint64_t leaves[5]) {
 }
 
 static uint64_t store_sentinel_leaf(memory_pager *mem) {
-    return store_leaf(mem, (kv[]){{str(""), str("")}}, 1);
+    return store_leaf(mem, (entry[]){{str(""), str("")}}, 1);
 }
 
-static uint64_t store_leaf(memory_pager *mem, const kv *kvs, uint16_t count) {
+static uint64_t store_leaf(memory_pager *mem, const entry *kvs, uint16_t count) {
     uint8_t node[BTREE_PAGE_SIZE] = {0};
 
     node_set_type(node, NODE_LEAF);
