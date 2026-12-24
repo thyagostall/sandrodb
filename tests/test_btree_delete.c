@@ -23,18 +23,18 @@ static kv growing_kvs[5];
 static void test_delete_existing_key(void);
 static void test_delete_missing_key(void);
 static void test_delete_invalid_key(void);
-static void test_delete_all_keys_shrinks_the_tree(void);
+static void test_delete_all_keys_shrinks_tree(void);
 static void test_delete_missing_key_in_deep_tree(void);
 static void test_delete_descending_merges_left(void);
-static void test_delete_first_key_of_a_leaf(void);
+static void test_delete_first_key_of_leaf(void);
 static void test_delete_then_reinsert(void);
 static void test_delete_long_keys_ascending(void);
 static void test_delete_long_keys_descending(void);
 static void test_delete_empties_only_child_and_shrinks_two_levels(void);
 static void test_delete_keeps_middle_child_between_full_siblings(void);
 static void test_delete_keeps_last_child_next_to_full_left_sibling(void);
-static void test_delete_with_longer_parent_key_splits_the_root(void);
-static void test_delete_with_longer_parent_key_splits_an_internal_node(void);
+static void test_delete_with_longer_parent_key_splits_root(void);
+static void test_delete_with_longer_parent_key_splits_internal_node(void);
 
 static void insert_numbered(btree *tree);
 static void insert_long_keys(btree *tree);
@@ -47,18 +47,18 @@ int main(void) {
     test_delete_existing_key();
     test_delete_missing_key();
     test_delete_invalid_key();
-    test_delete_all_keys_shrinks_the_tree();
+    test_delete_all_keys_shrinks_tree();
     test_delete_missing_key_in_deep_tree();
     test_delete_descending_merges_left();
-    test_delete_first_key_of_a_leaf();
+    test_delete_first_key_of_leaf();
     test_delete_then_reinsert();
     test_delete_long_keys_ascending();
     test_delete_long_keys_descending();
     test_delete_empties_only_child_and_shrinks_two_levels();
     test_delete_keeps_middle_child_between_full_siblings();
     test_delete_keeps_last_child_next_to_full_left_sibling();
-    test_delete_with_longer_parent_key_splits_the_root();
-    test_delete_with_longer_parent_key_splits_an_internal_node();
+    test_delete_with_longer_parent_key_splits_root();
+    test_delete_with_longer_parent_key_splits_internal_node();
 
     printf("ok\n");
     return 0;
@@ -114,7 +114,7 @@ static void test_delete_invalid_key(void) {
     memory_pager_destroy(&mem);
 }
 
-static void test_delete_all_keys_shrinks_the_tree(void) {
+static void test_delete_all_keys_shrinks_tree(void) {
     memory_pager mem;
     btree tree;
     slice found;
@@ -193,7 +193,7 @@ static void test_delete_descending_merges_left(void) {
     memory_pager_destroy(&mem);
 }
 
-static void test_delete_first_key_of_a_leaf(void) {
+static void test_delete_first_key_of_leaf(void) {
     static kv expected[NUMBERED - 1];
     char first[16] = {0};
     memory_pager mem;
@@ -343,7 +343,7 @@ static void test_delete_keeps_last_child_next_to_full_left_sibling(void) {
     memory_pager_destroy(&mem);
 }
 
-static void test_delete_with_longer_parent_key_splits_the_root(void) {
+static void test_delete_with_longer_parent_key_splits_root(void) {
     uint64_t leaves[6];
     memory_pager mem;
 
@@ -363,7 +363,7 @@ static void test_delete_with_longer_parent_key_splits_the_root(void) {
     memory_pager_destroy(&mem);
 }
 
-static void test_delete_with_longer_parent_key_splits_an_internal_node(void) {
+static void test_delete_with_longer_parent_key_splits_internal_node(void) {
     uint64_t leaves[5];
     memory_pager mem;
 

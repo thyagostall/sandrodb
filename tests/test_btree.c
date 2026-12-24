@@ -16,12 +16,12 @@ static void test_missing_key(void);
 static void test_get_invalid_key(void);
 static void test_insert_invalid_key(void);
 static void test_insert_invalid_val(void);
-static void test_many_inserts_grow_the_tree(void);
+static void test_many_inserts_grow_tree(void);
 static void test_large_values(void);
 static void test_insert_max_key_and_val(void);
 static void test_update_grows_value_and_splits(void);
 static void test_insert_splits_in_three(void);
-static void test_long_keys_grow_the_tree_to_height_three(void);
+static void test_long_keys_grow_tree_to_height_three(void);
 
 int main(void) {
     test_init_creates_sentinel_leaf();
@@ -33,12 +33,12 @@ int main(void) {
     test_insert_invalid_key();
     test_insert_invalid_val();
 
-    test_many_inserts_grow_the_tree();
+    test_many_inserts_grow_tree();
     test_large_values();
     test_insert_max_key_and_val();
     test_update_grows_value_and_splits();
     test_insert_splits_in_three();
-    test_long_keys_grow_the_tree_to_height_three();
+    test_long_keys_grow_tree_to_height_three();
 
     printf("ok\n");
     return 0;
@@ -165,7 +165,7 @@ static void test_insert_invalid_val(void) {
     memory_pager_destroy(&mem);
 }
 
-static void test_many_inserts_grow_the_tree(void) {
+static void test_many_inserts_grow_tree(void) {
     memory_pager mem;
     btree tree;
     char key[16];
@@ -279,7 +279,7 @@ static void test_insert_splits_in_three(void) {
     memory_pager_destroy(&mem);
 }
 
-static void test_long_keys_grow_the_tree_to_height_three(void) {
+static void test_long_keys_grow_tree_to_height_three(void) {
     static char keys[60][BTREE_MAX_KEY_SIZE];
     static kv expected[60];
     memory_pager mem;
