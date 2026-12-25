@@ -10,8 +10,10 @@ use crate::node::{PAGE_SIZE, Page};
 
 pub const FIRST_CHUNK_SIZE: u64 = 64 << 20;
 
-const _: () =
-    assert!(FIRST_CHUNK_SIZE.is_multiple_of(PAGE_SIZE as u64), "a page must never be split across two chunks");
+const _: () = assert!(
+    FIRST_CHUNK_SIZE.is_multiple_of(PAGE_SIZE as u64),
+    "a page must never be split across two chunks"
+);
 
 pub struct FilePager {
     file: File,
@@ -32,8 +34,14 @@ struct PendingPage {
 
 impl FilePager {
     pub fn open(file: File, flushed: u64) -> io::Result<FilePager> {
-        let mut pager =
-            FilePager { file, chunks: Vec::new(), chunks_byte_size: 0, flushed, appended: 0, pending: Vec::new() };
+        let mut pager = FilePager {
+            file,
+            chunks: Vec::new(),
+            chunks_byte_size: 0,
+            flushed,
+            appended: 0,
+            pending: Vec::new(),
+        };
 
         pager.extend_mapping(byte_size(flushed))?;
         Ok(pager)
@@ -51,7 +59,8 @@ impl FilePager {
         self.extend_mapping(byte_size(self.flushed + self.appended))?;
 
         for pending in &self.pending {
-            self.file.write_all_at(pending.page.as_slice(), pending.id.offset())?;
+            self.file
+                .write_all_at(pending.page.as_slice(), pending.id.offset())?;
         }
 
         self.flushed += self.appended;
@@ -77,7 +86,12 @@ impl FilePager {
 
         // SAFETY: the file is only written through this pager, and only by write, which
         // takes &mut self, so no page borrowed from the mapping can change underneath.
-        let chunk = unsafe { MmapOptions::new().offset(self.chunks_byte_size).len(alloc as usize).map(&self.file)? };
+        let chunk = unsafe {
+            MmapOptions::new()
+                .offset(self.chunks_byte_size)
+                .len(alloc as usize)
+                .map(&self.file)?
+        };
 
         self.chunks.push(chunk);
         self.chunks_byte_size += alloc;
@@ -126,7 +140,10 @@ impl Pager for FilePager {
         let id = PageId::new(self.flushed + self.appended);
         self.appended += 1;
 
-        self.pending.push(PendingPage { id, page: Box::new(*page) });
+        self.pending.push(PendingPage {
+            id,
+            page: Box::new(*page),
+        });
         Ok(id)
     }
 
@@ -396,7 +413,8 @@ mod tests {
     }
 
     fn write_page_marker(file: &File, id: u64, marker: u8) {
-        file.write_all_at(&make_page(marker), id * PAGE_SIZE as u64).unwrap();
+        file.write_all_at(&make_page(marker), id * PAGE_SIZE as u64)
+            .unwrap();
     }
 
     fn open_read_only_temp_file() -> File {
@@ -406,7 +424,8 @@ mod tests {
     fn marker_on_disk(file: &File, id: u64) -> u8 {
         let mut page = [0; PAGE_SIZE];
 
-        file.read_exact_at(&mut page, id * PAGE_SIZE as u64).unwrap();
+        file.read_exact_at(&mut page, id * PAGE_SIZE as u64)
+            .unwrap();
         page[PAGE_SIZE - 1]
     }
 }

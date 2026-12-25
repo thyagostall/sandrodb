@@ -26,7 +26,13 @@ impl FreeList {
     pub fn create(pager: &mut impl Pager) -> Result<FreeList> {
         let first_page = new_list_page(pager)?;
 
-        Ok(FreeList { head_page: first_page, head_seq: 0, tail_page: first_page, tail_seq: 0, max_seq: 0 })
+        Ok(FreeList {
+            head_page: first_page,
+            head_seq: 0,
+            tail_page: first_page,
+            tail_seq: 0,
+            max_seq: 0,
+        })
     }
 
     pub fn from_disk(fields: [u64; 4], page_count: u64) -> Option<FreeList> {
@@ -34,11 +40,22 @@ impl FreeList {
         let head_page = PageId::from_disk(head_page, page_count)?;
         let tail_page = PageId::from_disk(tail_page, page_count)?;
 
-        (head_seq <= tail_seq).then_some(FreeList { head_page, head_seq, tail_page, tail_seq, max_seq: tail_seq })
+        (head_seq <= tail_seq).then_some(FreeList {
+            head_page,
+            head_seq,
+            tail_page,
+            tail_seq,
+            max_seq: tail_seq,
+        })
     }
 
     pub fn to_disk(&self) -> [u64; 4] {
-        [self.head_page.raw(), self.head_seq, self.tail_page.raw(), self.tail_seq]
+        [
+            self.head_page.raw(),
+            self.head_seq,
+            self.tail_page.raw(),
+            self.tail_seq,
+        ]
     }
 
     pub fn pop(&mut self, pager: &mut impl Pager) -> Result<Option<PageId>> {
@@ -54,7 +71,11 @@ impl FreeList {
     }
 
     pub fn push(&mut self, pager: &mut impl Pager, id: PageId) -> Result<()> {
-        set_item(pager.get_mut(self.tail_page)?, seq_to_slot(self.tail_seq), id);
+        set_item(
+            pager.get_mut(self.tail_page)?,
+            seq_to_slot(self.tail_seq),
+            id,
+        );
         self.tail_seq += 1;
 
         if seq_to_slot(self.tail_seq) != 0 {
@@ -208,7 +229,10 @@ mod tests {
         list.set_max_seq();
 
         for i in 0..CAPACITY + 1 {
-            assert_eq!(list.pop(&mut memory).unwrap(), Some(PageId::new(FIRST_ITEM + i)));
+            assert_eq!(
+                list.pop(&mut memory).unwrap(),
+                Some(PageId::new(FIRST_ITEM + i))
+            );
         }
     }
 

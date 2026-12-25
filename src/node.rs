@@ -19,7 +19,8 @@ const OFFSET_SIZE: usize = 2;
 const KV_SIZES_SIZE: usize = 4;
 
 const _: () = assert!(
-    HEADER_SIZE + POINTER_SIZE + OFFSET_SIZE + KV_SIZES_SIZE + MAX_KEY_SIZE + MAX_VAL_SIZE <= PAGE_SIZE,
+    HEADER_SIZE + POINTER_SIZE + OFFSET_SIZE + KV_SIZES_SIZE + MAX_KEY_SIZE + MAX_VAL_SIZE
+        <= PAGE_SIZE,
     "a node with one max-size key-value must fit in a page"
 );
 
@@ -53,7 +54,8 @@ pub struct ChildRef<'a> {
 
 impl<B: AsRef<[u8]>> Node<B> {
     pub fn node_type(&self) -> NodeType {
-        NodeType::try_from(self.read_u16(TYPE_POS)).expect("node type is checked when the node is read")
+        NodeType::try_from(self.read_u16(TYPE_POS))
+            .expect("node type is checked when the node is read")
     }
 
     pub fn key_count(&self) -> usize {
@@ -115,7 +117,10 @@ impl<B: AsRef<[u8]>> Node<B> {
         let right_start = self.find_split_point(0, count);
 
         if self.range_size(0, right_start) <= PAGE_SIZE {
-            return vec![self.build_from_range(0, right_start), self.build_from_range(right_start, count)];
+            return vec![
+                self.build_from_range(0, right_start),
+                self.build_from_range(right_start, count),
+            ];
         }
 
         let middle_start = self.find_split_point(0, right_start);
@@ -153,7 +158,8 @@ impl<B: AsRef<[u8]>> Node<B> {
     }
 
     fn range_size(&self, from: usize, to: usize) -> usize {
-        HEADER_SIZE + (POINTER_SIZE + OFFSET_SIZE) * (to - from) + self.offset(to) - self.offset(from)
+        HEADER_SIZE + (POINTER_SIZE + OFFSET_SIZE) * (to - from) + self.offset(to)
+            - self.offset(from)
     }
 
     fn kv_layout(&self, i: usize) -> (usize, usize, usize) {
@@ -279,7 +285,12 @@ impl Node<Vec<u8>> {
         new
     }
 
-    pub fn leaf_insert(old: &Node<impl AsRef<[u8]>>, i: usize, key: &[u8], val: &[u8]) -> Node<Vec<u8>> {
+    pub fn leaf_insert(
+        old: &Node<impl AsRef<[u8]>>,
+        i: usize,
+        key: &[u8],
+        val: &[u8],
+    ) -> Node<Vec<u8>> {
         let old_count = old.key_count();
         assert!(i <= old_count);
 
@@ -291,7 +302,12 @@ impl Node<Vec<u8>> {
         new
     }
 
-    pub fn leaf_update(old: &Node<impl AsRef<[u8]>>, i: usize, key: &[u8], val: &[u8]) -> Node<Vec<u8>> {
+    pub fn leaf_update(
+        old: &Node<impl AsRef<[u8]>>,
+        i: usize,
+        key: &[u8],
+        val: &[u8],
+    ) -> Node<Vec<u8>> {
         let old_count = old.key_count();
         assert!(i < old_count);
 
@@ -325,7 +341,11 @@ impl Node<Vec<u8>> {
         assert!(index + replaced <= old_count);
 
         let after = index + replaced;
-        let mut new = Node::empty(NodeType::Internal, old_count - replaced + children.len(), 2 * PAGE_SIZE);
+        let mut new = Node::empty(
+            NodeType::Internal,
+            old_count - replaced + children.len(),
+            2 * PAGE_SIZE,
+        );
 
         new.copy_entries(0, old, 0, index);
 
@@ -359,7 +379,9 @@ impl Node<Vec<u8>> {
     }
 
     fn empty(node_type: NodeType, key_count: usize, capacity: usize) -> Node<Vec<u8>> {
-        let mut new = Node { data: vec![0; capacity] };
+        let mut new = Node {
+            data: vec![0; capacity],
+        };
 
         new.set_type(node_type);
         new.set_key_count(key_count);
@@ -368,7 +390,12 @@ impl Node<Vec<u8>> {
 
     fn copy_entries(&mut self, dst: usize, old: &Node<impl AsRef<[u8]>>, src: usize, n: usize) {
         for i in 0..n {
-            self.set_entry(dst + i, old.ptr(src + i), old.key(src + i), old.val(src + i));
+            self.set_entry(
+                dst + i,
+                old.ptr(src + i),
+                old.key(src + i),
+                old.val(src + i),
+            );
         }
     }
 
@@ -688,7 +715,10 @@ mod tests {
         let mut node = build_old_node();
         node.data[KEY_COUNT_POS..KEY_COUNT_POS + 2].copy_from_slice(&u16::MAX.to_le_bytes());
 
-        assert!(matches!(Node::read(&node.data[..PAGE_SIZE]), Err(Error::Corrupt)));
+        assert!(matches!(
+            Node::read(&node.data[..PAGE_SIZE]),
+            Err(Error::Corrupt)
+        ));
     }
 
     #[test]
@@ -697,7 +727,10 @@ mod tests {
         let key_len_pos = HEADER_SIZE + POINTER_SIZE + OFFSET_SIZE + KV_KEY_LEN_POS;
         node.data[key_len_pos..key_len_pos + 2].copy_from_slice(&u16::MAX.to_le_bytes());
 
-        assert!(matches!(Node::read(&node.data[..PAGE_SIZE]), Err(Error::Corrupt)));
+        assert!(matches!(
+            Node::read(&node.data[..PAGE_SIZE]),
+            Err(Error::Corrupt)
+        ));
     }
 
     #[test]
@@ -747,7 +780,12 @@ mod tests {
     fn replace_children_should_replace_child_with_three() {
         let old = build_internal_node();
 
-        let new = Node::replace_children(&old, 1, 1, &[child(12, "f"), child(13, "h"), child(14, "k")]);
+        let new = Node::replace_children(
+            &old,
+            1,
+            1,
+            &[child(12, "f"), child(13, "h"), child(14, "k")],
+        );
 
         assert_eq!(new.key_count(), 5);
         assert_child(&new, 0, 5, "");
@@ -1027,7 +1065,10 @@ mod tests {
 
         assert_eq!(
             node.size(),
-            HEADER_SIZE + 2 * (POINTER_SIZE + OFFSET_SIZE) + (KV_SIZES_SIZE + 1 + 1) + (KV_SIZES_SIZE + 2 + 2)
+            HEADER_SIZE
+                + 2 * (POINTER_SIZE + OFFSET_SIZE)
+                + (KV_SIZES_SIZE + 1 + 1)
+                + (KV_SIZES_SIZE + 2 + 2)
         );
     }
 
@@ -1109,7 +1150,10 @@ mod tests {
     }
 
     fn child(id: u64, key: &str) -> ChildRef<'_> {
-        ChildRef { id: PageId::new(id), key: key.as_bytes() }
+        ChildRef {
+            id: PageId::new(id),
+            key: key.as_bytes(),
+        }
     }
 
     fn assert_entry(node: &Node<impl AsRef<[u8]>>, i: usize, key: &str, val: &str) {

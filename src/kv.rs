@@ -32,7 +32,11 @@ impl Kv {
     pub fn open(path: impl AsRef<Path>) -> Result<Kv> {
         let file = open_file_synced(path.as_ref())?;
         let file_size = file.metadata()?.len();
-        let meta_on_disk = if file_size > 0 { Some(read_meta(&file, file_size)?) } else { None };
+        let meta_on_disk = if file_size > 0 {
+            Some(read_meta(&file, file_size)?)
+        } else {
+            None
+        };
 
         let mut pager = FilePager::open(file, meta_on_disk.map_or(1, |meta| meta.flushed))?;
 
@@ -46,7 +50,12 @@ impl Kv {
             Some(meta) => (meta.free, BTree::open(meta.root)),
         };
 
-        Ok(Kv { pager, free, tree, failed: false })
+        Ok(Kv {
+            pager,
+            free,
+            tree,
+            failed: false,
+        })
     }
 
     pub fn get(&self, key: &[u8]) -> Result<&[u8]> {
@@ -55,20 +64,30 @@ impl Kv {
 
     pub fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
         let before = self.current_meta();
-        let inserted = self.tree.insert(&mut RecyclePager::new(&mut self.pager, &mut self.free), key, val);
+        let inserted = self.tree.insert(
+            &mut RecyclePager::new(&mut self.pager, &mut self.free),
+            key,
+            val,
+        );
 
         self.commit_or_revert(before, inserted)
     }
 
     pub fn remove(&mut self, key: &[u8]) -> Result<()> {
         let before = self.current_meta();
-        let removed = self.tree.remove(&mut RecyclePager::new(&mut self.pager, &mut self.free), key);
+        let removed = self
+            .tree
+            .remove(&mut RecyclePager::new(&mut self.pager, &mut self.free), key);
 
         self.commit_or_revert(before, removed)
     }
 
     fn current_meta(&self) -> Meta {
-        Meta { root: self.tree.root(), flushed: self.pager.flushed(), free: self.free }
+        Meta {
+            root: self.tree.root(),
+            flushed: self.pager.flushed(),
+            free: self.free,
+        }
     }
 
     fn commit_or_revert(&mut self, before: Meta, update: Result<()>) -> Result<()> {
@@ -117,7 +136,13 @@ fn open_file_synced(path: &Path) -> io::Result<File> {
     };
 
     let dir_file = File::open(dir)?;
-    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o644).open(path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o644)
+        .open(path)?;
 
     dir_file.sync_all()?;
     Ok(file)
@@ -154,7 +179,11 @@ impl Meta {
         let root = PageId::from_disk(root, flushed).ok_or(Error::BadFile)?;
         let free = FreeList::from_disk(free_list, flushed).ok_or(Error::BadFile)?;
 
-        Ok(Meta { root, flushed, free })
+        Ok(Meta {
+            root,
+            flushed,
+            free,
+        })
     }
 
     fn encode(&self) -> [u8; META_SIZE] {
@@ -260,7 +289,11 @@ mod tests {
         let mut db = Kv::open(&path).unwrap();
 
         for i in 0..MANY {
-            db.insert(format!("key{i:05}").as_bytes(), format!("val{i:05}").as_bytes()).unwrap();
+            db.insert(
+                format!("key{i:05}").as_bytes(),
+                format!("val{i:05}").as_bytes(),
+            )
+            .unwrap();
         }
 
         drop(db);
@@ -281,7 +314,12 @@ mod tests {
         db.insert(b"a", b"1").unwrap();
 
         db.pager.file().read_exact_at(&mut meta, 0).unwrap();
-        let fields: Vec<u64> = meta.as_chunks().0.iter().map(|&field| u64::from_le_bytes(field)).collect();
+        let fields: Vec<u64> = meta
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&field| u64::from_le_bytes(field))
+            .collect();
 
         assert_eq!(&meta[..8], b"SandroDB");
         assert_eq!(fields[1], 2);
@@ -405,7 +443,10 @@ mod tests {
 
     #[test]
     fn open_should_fail_in_missing_directory() {
-        assert!(matches!(Kv::open("/tmp/sandrodb-missing-dir/db"), Err(Error::Io(_))));
+        assert!(matches!(
+            Kv::open("/tmp/sandrodb-missing-dir/db"),
+            Err(Error::Io(_))
+        ));
     }
 
     #[test]
@@ -474,7 +515,13 @@ mod tests {
     fn write_meta_page(path: &Path, magic: &[u8; 8], root: u64, flushed: u64) {
         let mut meta_page = [0; PAGE_SIZE];
         let fields = [u64::from_le_bytes(*magic), FORMAT_VERSION, root, flushed];
-        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .unwrap();
 
         for (slot, field) in meta_page.as_chunks_mut().0.iter_mut().zip(fields) {
             *slot = field.to_le_bytes();
@@ -493,7 +540,8 @@ mod tests {
         let file = OpenOptions::new().write(true).open(path).unwrap();
         let slot = seq % crate::free_list::CAPACITY;
 
-        file.write_all_at(&[0; 8], list_page.offset() + 8 + 8 * slot).unwrap();
+        file.write_all_at(&[0; 8], list_page.offset() + 8 + 8 * slot)
+            .unwrap();
     }
 
     fn assert_kv_get(db: &Kv, key: &str, val: &str) {
@@ -526,7 +574,11 @@ mod tests {
 
     fn rewrite_keys(db: &mut Kv, round: usize) {
         for i in 0..REWRITE_KEYS {
-            db.insert(format!("key{i:05}").as_bytes(), format!("r{round}-{i:05}").as_bytes()).unwrap();
+            db.insert(
+                format!("key{i:05}").as_bytes(),
+                format!("r{round}-{i:05}").as_bytes(),
+            )
+            .unwrap();
         }
     }
 

@@ -31,7 +31,10 @@ impl Default for MemoryPager {
 
 impl Pager for MemoryPager {
     fn get(&self, id: PageId) -> Result<&Page> {
-        self.pages.get(id.raw() as usize).and_then(Option::as_deref).ok_or(Error::Corrupt)
+        self.pages
+            .get(id.raw() as usize)
+            .and_then(Option::as_deref)
+            .ok_or(Error::Corrupt)
     }
 
     fn store(&mut self, page: &Page) -> Result<PageId> {
@@ -112,11 +115,17 @@ mod tests {
         let mut memory = MemoryPager::new();
 
         for i in 1..=100u8 {
-            assert_eq!(memory.store(&make_page(i)).unwrap(), PageId::new(u64::from(i)));
+            assert_eq!(
+                memory.store(&make_page(i)).unwrap(),
+                PageId::new(u64::from(i))
+            );
         }
 
         for i in 1..=100u8 {
-            assert_eq!(memory.get(PageId::new(u64::from(i))).unwrap()[PAGE_SIZE - 1], i);
+            assert_eq!(
+                memory.get(PageId::new(u64::from(i))).unwrap()[PAGE_SIZE - 1],
+                i
+            );
         }
     }
 }

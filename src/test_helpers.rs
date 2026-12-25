@@ -16,7 +16,10 @@ pub struct Entry {
 
 impl Entry {
     pub fn new(key: &[u8], val: &[u8]) -> Entry {
-        Entry { key: key.to_vec(), val: val.to_vec() }
+        Entry {
+            key: key.to_vec(),
+            val: val.to_vec(),
+        }
     }
 }
 
@@ -73,7 +76,13 @@ pub fn assert_tree_empty(tree: &BTree, pager: &impl Pager) {
 }
 
 pub fn assert_tree_matches(tree: &BTree, memory: &MemoryPager, expected: &[Entry]) {
-    let mut walk = TreeWalk { pager: memory, expected, next: 0, leaf_depth: None, reachable: 0 };
+    let mut walk = TreeWalk {
+        pager: memory,
+        expected,
+        next: 0,
+        leaf_depth: None,
+        reachable: 0,
+    };
     let root = read(memory, tree.root());
 
     assert!(root.node_type() == NodeType::Leaf || root.key_count() > 1);
@@ -125,7 +134,11 @@ fn walk_node(walk: &mut TreeWalk, id: PageId, low: &[u8], high: Option<&[u8]>, d
     }
 
     for i in 0..count {
-        let child_high = if i + 1 < count { Some(node.key(i + 1)) } else { high };
+        let child_high = if i + 1 < count {
+            Some(node.key(i + 1))
+        } else {
+            high
+        };
 
         assert!(node.val(i).is_empty());
         walk_node(walk, node.child(i), node.key(i), child_high, depth + 1);
