@@ -1,4 +1,5 @@
 use crate::bytes::{get_u64, set_u64};
+use crate::error::{Error, Result};
 use crate::node::PAGE_SIZE;
 use crate::pager::{PageId, Pager};
 
@@ -22,10 +23,10 @@ struct Popped {
 }
 
 impl FreeList {
-    pub fn create(pager: &mut impl Pager) -> FreeList {
-        let first_page = new_list_page(pager);
+    pub fn create(pager: &mut impl Pager) -> Result<FreeList> {
+        let first_page = new_list_page(pager)?;
 
-        FreeList { head_page: first_page, head_seq: 0, tail_page: first_page, tail_seq: 0, max_seq: 0 }
+        Ok(FreeList { head_page: first_page, head_seq: 0, tail_page: first_page, tail_seq: 0, max_seq: 0 })
     }
 
     pub fn from_disk(fields: [u64; 4], page_count: u64) -> Option<FreeList> {
@@ -40,63 +41,68 @@ impl FreeList {
         [self.head_page.raw(), self.head_seq, self.tail_page.raw(), self.tail_seq]
     }
 
-    pub fn pop(&mut self, pager: &mut impl Pager) -> Option<PageId> {
-        let popped = self.pop_head(pager)?;
+    pub fn pop(&mut self, pager: &mut impl Pager) -> Result<Option<PageId>> {
+        let Some(popped) = self.pop_head(pager)? else {
+            return Ok(None);
+        };
 
         if let Some(old_head) = popped.old_head {
-            self.push(pager, old_head);
+            self.push(pager, old_head)?;
         }
 
-        Some(popped.id)
+        Ok(Some(popped.id))
     }
 
-    pub fn push(&mut self, pager: &mut impl Pager, id: PageId) {
-        set_item(pager.get_mut(self.tail_page), seq_to_slot(self.tail_seq), id);
+    pub fn push(&mut self, pager: &mut impl Pager, id: PageId) -> Result<()> {
+        set_item(pager.get_mut(self.tail_page)?, seq_to_slot(self.tail_seq), id);
         self.tail_seq += 1;
 
         if seq_to_slot(self.tail_seq) != 0 {
-            return;
+            return Ok(());
         }
 
-        let popped = self.pop_head(pager);
+        let popped = self.pop_head(pager)?;
         let next = match popped {
             Some(Popped { id, .. }) => id,
-            None => new_list_page(pager),
+            None => new_list_page(pager)?,
         };
 
-        set_next(pager.get_mut(self.tail_page), next);
+        set_next(pager.get_mut(self.tail_page)?, next);
         self.tail_page = next;
 
         if let Some(old_head) = popped.and_then(|popped| popped.old_head) {
-            set_item(pager.get_mut(self.tail_page), 0, old_head);
+            set_item(pager.get_mut(self.tail_page)?, 0, old_head);
             self.tail_seq += 1;
         }
+
+        Ok(())
     }
 
     pub fn set_max_seq(&mut self) {
         self.max_seq = self.tail_seq;
     }
 
-    fn pop_head(&mut self, pager: &impl Pager) -> Option<Popped> {
+    fn pop_head(&mut self, pager: &impl Pager) -> Result<Option<Popped>> {
         if self.head_seq == self.max_seq {
-            return None;
+            return Ok(None);
         }
 
-        let list_page = pager.get(self.head_page);
-        let id = get_item(list_page, seq_to_slot(self.head_seq));
+        let list_page = pager.get(self.head_page)?;
+        let id = get_item(list_page, seq_to_slot(self.head_seq))?;
+        let next = get_next(list_page);
         let mut old_head = None;
-        self.head_seq += 1;
 
-        if seq_to_slot(self.head_seq) == 0 {
+        if seq_to_slot(self.head_seq + 1) == 0 {
             old_head = Some(self.head_page);
-            self.head_page = get_next(list_page);
+            self.head_page = next?;
         }
 
-        Some(Popped { id, old_head })
+        self.head_seq += 1;
+        Ok(Some(Popped { id, old_head }))
     }
 }
 
-fn new_list_page(pager: &mut impl Pager) -> PageId {
+fn new_list_page(pager: &mut impl Pager) -> Result<PageId> {
     pager.store(&[0; PAGE_SIZE])
 }
 
@@ -104,16 +110,16 @@ fn seq_to_slot(seq: u64) -> usize {
     (seq % CAPACITY) as usize
 }
 
-fn get_next(list_page: &[u8]) -> PageId {
-    PageId::new(get_u64(list_page))
+fn get_next(list_page: &[u8]) -> Result<PageId> {
+    PageId::from_raw(get_u64(list_page)).ok_or(Error::Corrupt)
 }
 
 fn set_next(list_page: &mut [u8], next: PageId) {
     set_u64(list_page, next.raw());
 }
 
-fn get_item(list_page: &[u8], slot: usize) -> PageId {
-    PageId::new(get_u64(&list_page[HEADER_SIZE + 8 * slot..]))
+fn get_item(list_page: &[u8], slot: usize) -> Result<PageId> {
+    PageId::from_raw(get_u64(&list_page[HEADER_SIZE + 8 * slot..])).ok_or(Error::Corrupt)
 }
 
 fn set_item(list_page: &mut [u8], slot: usize, id: PageId) {
@@ -128,69 +134,80 @@ mod tests {
     const FIRST_ITEM: u64 = 1000;
 
     #[test]
+    fn pop_should_fail_on_zero_item() {
+        let mut memory = MemoryPager::new();
+        let mut list = FreeList::create(&mut memory).unwrap();
+        list.push(&mut memory, PageId::new(10)).unwrap();
+        list.set_max_seq();
+        memory.get_mut(list.head_page).unwrap()[HEADER_SIZE..HEADER_SIZE + 8].fill(0);
+
+        assert!(matches!(list.pop(&mut memory), Err(Error::Corrupt)));
+    }
+
+    #[test]
     fn pop_should_return_none_when_empty() {
         let mut memory = MemoryPager::new();
-        let mut list = FreeList::create(&mut memory);
+        let mut list = FreeList::create(&mut memory).unwrap();
 
-        assert_eq!(list.pop(&mut memory), None);
+        assert_eq!(list.pop(&mut memory).unwrap(), None);
     }
 
     #[test]
     fn pop_should_return_none_for_items_pushed_after_max_seq() {
         let mut memory = MemoryPager::new();
-        let mut list = FreeList::create(&mut memory);
-        list.push(&mut memory, PageId::new(10));
+        let mut list = FreeList::create(&mut memory).unwrap();
+        list.push(&mut memory, PageId::new(10)).unwrap();
         list.set_max_seq();
-        list.push(&mut memory, PageId::new(20));
-        list.pop(&mut memory);
+        list.push(&mut memory, PageId::new(20)).unwrap();
+        list.pop(&mut memory).unwrap();
 
-        assert_eq!(list.pop(&mut memory), None);
+        assert_eq!(list.pop(&mut memory).unwrap(), None);
     }
 
     #[test]
     fn pop_should_return_items_after_max_seq_advances() {
         let mut memory = MemoryPager::new();
-        let mut list = FreeList::create(&mut memory);
-        list.push(&mut memory, PageId::new(10));
+        let mut list = FreeList::create(&mut memory).unwrap();
+        list.push(&mut memory, PageId::new(10)).unwrap();
         list.set_max_seq();
-        list.push(&mut memory, PageId::new(20));
-        list.pop(&mut memory);
+        list.push(&mut memory, PageId::new(20)).unwrap();
+        list.pop(&mut memory).unwrap();
 
         list.set_max_seq();
 
-        assert_eq!(list.pop(&mut memory), Some(PageId::new(20)));
+        assert_eq!(list.pop(&mut memory).unwrap(), Some(PageId::new(20)));
     }
 
     #[test]
     fn pop_should_return_items_in_push_order() {
         let mut memory = MemoryPager::new();
-        let mut list = FreeList::create(&mut memory);
-        list.push(&mut memory, PageId::new(10));
-        list.push(&mut memory, PageId::new(20));
-        list.push(&mut memory, PageId::new(30));
+        let mut list = FreeList::create(&mut memory).unwrap();
+        list.push(&mut memory, PageId::new(10)).unwrap();
+        list.push(&mut memory, PageId::new(20)).unwrap();
+        list.push(&mut memory, PageId::new(30)).unwrap();
         list.set_max_seq();
 
-        assert_eq!(list.pop(&mut memory), Some(PageId::new(10)));
-        assert_eq!(list.pop(&mut memory), Some(PageId::new(20)));
-        assert_eq!(list.pop(&mut memory), Some(PageId::new(30)));
+        assert_eq!(list.pop(&mut memory).unwrap(), Some(PageId::new(10)));
+        assert_eq!(list.pop(&mut memory).unwrap(), Some(PageId::new(20)));
+        assert_eq!(list.pop(&mut memory).unwrap(), Some(PageId::new(30)));
     }
 
     #[test]
     fn pop_should_return_items_in_order_across_pages() {
         let mut memory = MemoryPager::new();
-        let mut list = FreeList::create(&mut memory);
+        let mut list = FreeList::create(&mut memory).unwrap();
         push_items(&mut list, &mut memory, CAPACITY + 1);
         list.set_max_seq();
 
         for i in 0..CAPACITY + 1 {
-            assert_eq!(list.pop(&mut memory), Some(PageId::new(FIRST_ITEM + i)));
+            assert_eq!(list.pop(&mut memory).unwrap(), Some(PageId::new(FIRST_ITEM + i)));
         }
     }
 
     #[test]
     fn pop_should_recycle_emptied_head_page() {
         let mut memory = MemoryPager::new();
-        let mut list = FreeList::create(&mut memory);
+        let mut list = FreeList::create(&mut memory).unwrap();
         let first_list_page = list.head_page;
         push_items(&mut list, &mut memory, CAPACITY);
         list.set_max_seq();
@@ -199,13 +216,13 @@ mod tests {
 
         list.set_max_seq();
         assert_ne!(list.head_page, first_list_page);
-        assert_eq!(list.pop(&mut memory), Some(first_list_page));
+        assert_eq!(list.pop(&mut memory).unwrap(), Some(first_list_page));
     }
 
     #[test]
     fn push_should_add_tail_page_when_full() {
         let mut memory = MemoryPager::new();
-        let mut list = FreeList::create(&mut memory);
+        let mut list = FreeList::create(&mut memory).unwrap();
         let first_list_page = list.tail_page;
 
         push_items(&mut list, &mut memory, CAPACITY);
@@ -217,7 +234,7 @@ mod tests {
     #[test]
     fn push_should_take_new_tail_page_from_list() {
         let mut memory = MemoryPager::new();
-        let mut list = FreeList::create(&mut memory);
+        let mut list = FreeList::create(&mut memory).unwrap();
         let free_page = fill_and_drain_first_page(&mut list, &mut memory);
 
         push_items(&mut list, &mut memory, CAPACITY);
@@ -228,7 +245,7 @@ mod tests {
     #[test]
     fn push_should_recycle_head_page_it_empties() {
         let mut memory = MemoryPager::new();
-        let mut list = FreeList::create(&mut memory);
+        let mut list = FreeList::create(&mut memory).unwrap();
         let first_list_page = list.head_page;
         fill_and_drain_first_page(&mut list, &mut memory);
 
@@ -236,26 +253,26 @@ mod tests {
 
         list.set_max_seq();
         pop_items(&mut list, &mut memory, CAPACITY);
-        assert_eq!(list.pop(&mut memory), Some(first_list_page));
+        assert_eq!(list.pop(&mut memory).unwrap(), Some(first_list_page));
     }
 
     fn push_items(list: &mut FreeList, memory: &mut MemoryPager, count: u64) {
         for i in 0..count {
-            list.push(memory, PageId::new(FIRST_ITEM + i));
+            list.push(memory, PageId::new(FIRST_ITEM + i)).unwrap();
         }
     }
 
     fn pop_items(list: &mut FreeList, memory: &mut MemoryPager, count: u64) {
         for _ in 0..count {
-            list.pop(memory);
+            list.pop(memory).unwrap();
         }
     }
 
     fn fill_and_drain_first_page(list: &mut FreeList, memory: &mut MemoryPager) -> PageId {
-        let free_page = memory.store(&[0; PAGE_SIZE]);
+        let free_page = memory.store(&[0; PAGE_SIZE]).unwrap();
 
         push_items(list, memory, CAPACITY - 1);
-        list.push(memory, free_page);
+        list.push(memory, free_page).unwrap();
         list.set_max_seq();
         pop_items(list, memory, CAPACITY - 1);
 

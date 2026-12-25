@@ -7,6 +7,7 @@ pub enum Error {
     KeyInvalid,
     ValInvalid,
     BadFile,
+    Corrupt,
     Io(io::Error),
 }
 
@@ -19,6 +20,7 @@ impl fmt::Display for Error {
             Error::KeyInvalid => write!(f, "key is empty or too long"),
             Error::ValInvalid => write!(f, "value is too long"),
             Error::BadFile => write!(f, "file is not a SandroDB database"),
+            Error::Corrupt => write!(f, "database page is corrupt"),
             Error::Io(error) => write!(f, "I/O error: {error}"),
         }
     }

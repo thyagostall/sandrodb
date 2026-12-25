@@ -8,7 +8,7 @@ const LONG: usize = 60;
 #[test]
 fn remove_should_reject_empty_key() {
     let mut memory = MemoryPager::new();
-    let mut tree = BTree::create(&mut memory);
+    let mut tree = BTree::create(&mut memory).unwrap();
 
     assert!(matches!(tree.remove(&mut memory, b""), Err(Error::KeyInvalid)));
 
@@ -18,7 +18,7 @@ fn remove_should_reject_empty_key() {
 #[test]
 fn remove_should_reject_too_long_key() {
     let mut memory = MemoryPager::new();
-    let mut tree = BTree::create(&mut memory);
+    let mut tree = BTree::create(&mut memory).unwrap();
 
     assert!(matches!(tree.remove(&mut memory, &[0; MAX_KEY_SIZE + 1]), Err(Error::KeyInvalid)));
 
@@ -28,7 +28,7 @@ fn remove_should_reject_too_long_key() {
 #[test]
 fn remove_should_return_not_found_for_missing_key() {
     let mut memory = MemoryPager::new();
-    let mut tree = BTree::create(&mut memory);
+    let mut tree = BTree::create(&mut memory).unwrap();
     tree.insert(&mut memory, b"a", b"1").unwrap();
 
     assert!(matches!(tree.remove(&mut memory, b"z"), Err(Error::NotFound)));
@@ -39,7 +39,7 @@ fn remove_should_return_not_found_for_missing_key() {
 #[test]
 fn remove_should_return_not_found_for_key_between_keys_in_deep_tree() {
     let mut memory = MemoryPager::new();
-    let mut tree = BTree::create(&mut memory);
+    let mut tree = BTree::create(&mut memory).unwrap();
     let numbered = insert_numbered(&mut tree, &mut memory);
     assert!(tree_height(&tree, &memory) >= 2);
 
@@ -51,7 +51,7 @@ fn remove_should_return_not_found_for_key_between_keys_in_deep_tree() {
 #[test]
 fn remove_should_return_not_found_for_key_after_all_in_deep_tree() {
     let mut memory = MemoryPager::new();
-    let mut tree = BTree::create(&mut memory);
+    let mut tree = BTree::create(&mut memory).unwrap();
     let numbered = insert_numbered(&mut tree, &mut memory);
     assert!(tree_height(&tree, &memory) >= 2);
 
@@ -63,7 +63,7 @@ fn remove_should_return_not_found_for_key_after_all_in_deep_tree() {
 #[test]
 fn remove_should_remove_only_given_key() {
     let mut memory = MemoryPager::new();
-    let mut tree = BTree::create(&mut memory);
+    let mut tree = BTree::create(&mut memory).unwrap();
     tree.insert(&mut memory, b"a", b"1").unwrap();
     tree.insert(&mut memory, b"b", b"2").unwrap();
     tree.insert(&mut memory, b"c", b"3").unwrap();
@@ -76,10 +76,10 @@ fn remove_should_remove_only_given_key() {
 #[test]
 fn remove_should_remove_first_key_of_leaf() {
     let mut memory = MemoryPager::new();
-    let mut tree = BTree::create(&mut memory);
+    let mut tree = BTree::create(&mut memory).unwrap();
     let mut expected = insert_numbered(&mut tree, &mut memory);
-    let root = read(&memory, tree.root);
-    let first_key = read(&memory, root.child(1)).key(0).to_vec();
+    let root = read(&memory, tree.root).unwrap();
+    let first_key = read(&memory, root.child(1)).unwrap().key(0).to_vec();
     let index = expected.iter().position(|entry| entry.key == first_key).unwrap();
     expected.remove(index);
 
@@ -91,7 +91,7 @@ fn remove_should_remove_first_key_of_leaf() {
 #[test]
 fn remove_should_let_key_be_inserted_again() {
     let mut memory = MemoryPager::new();
-    let mut tree = BTree::create(&mut memory);
+    let mut tree = BTree::create(&mut memory).unwrap();
     let numbered = insert_numbered(&mut tree, &mut memory);
     tree.remove(&mut memory, &numbered[1000].key).unwrap();
 
@@ -103,9 +103,9 @@ fn remove_should_let_key_be_inserted_again() {
 #[test]
 fn remove_should_leave_empty_tree_after_removing_all_keys() {
     let mut memory = MemoryPager::new();
-    let mut tree = BTree::create(&mut memory);
+    let mut tree = BTree::create(&mut memory).unwrap();
     let numbered = insert_numbered(&mut tree, &mut memory);
-    assert_eq!(read(&memory, tree.root).node_type(), NodeType::Internal);
+    assert_eq!(read(&memory, tree.root).unwrap().node_type(), NodeType::Internal);
 
     for entry in &numbered {
         tree.remove(&mut memory, &entry.key).unwrap();
@@ -118,7 +118,7 @@ fn remove_should_leave_empty_tree_after_removing_all_keys() {
 #[test]
 fn remove_should_keep_remaining_keys_when_removing_descending() {
     let mut memory = MemoryPager::new();
-    let mut tree = BTree::create(&mut memory);
+    let mut tree = BTree::create(&mut memory).unwrap();
     let numbered = insert_numbered(&mut tree, &mut memory);
 
     remove_descending(&mut tree, &mut memory, &numbered[NUMBERED / 2..]);
@@ -129,7 +129,7 @@ fn remove_should_keep_remaining_keys_when_removing_descending() {
 #[test]
 fn remove_should_shrink_tree_when_removing_all_descending() {
     let mut memory = MemoryPager::new();
-    let mut tree = BTree::create(&mut memory);
+    let mut tree = BTree::create(&mut memory).unwrap();
     let numbered = insert_numbered(&mut tree, &mut memory);
 
     remove_descending(&mut tree, &mut memory, &numbered);
@@ -141,7 +141,7 @@ fn remove_should_shrink_tree_when_removing_all_descending() {
 #[test]
 fn remove_should_keep_remaining_long_keys_when_removing_ascending() {
     let mut memory = MemoryPager::new();
-    let mut tree = BTree::create(&mut memory);
+    let mut tree = BTree::create(&mut memory).unwrap();
     let long_entries = insert_long_keys(&mut tree, &mut memory);
 
     remove_ascending(&mut tree, &mut memory, &long_entries[..LONG / 2]);
@@ -152,7 +152,7 @@ fn remove_should_keep_remaining_long_keys_when_removing_ascending() {
 #[test]
 fn remove_should_shrink_tree_when_removing_all_long_keys_ascending() {
     let mut memory = MemoryPager::new();
-    let mut tree = BTree::create(&mut memory);
+    let mut tree = BTree::create(&mut memory).unwrap();
     let long_entries = insert_long_keys(&mut tree, &mut memory);
 
     remove_ascending(&mut tree, &mut memory, &long_entries);
@@ -164,7 +164,7 @@ fn remove_should_shrink_tree_when_removing_all_long_keys_ascending() {
 #[test]
 fn remove_should_keep_remaining_long_keys_when_removing_descending() {
     let mut memory = MemoryPager::new();
-    let mut tree = BTree::create(&mut memory);
+    let mut tree = BTree::create(&mut memory).unwrap();
     let long_entries = insert_long_keys(&mut tree, &mut memory);
 
     remove_descending(&mut tree, &mut memory, &long_entries[LONG / 2..]);
@@ -175,7 +175,7 @@ fn remove_should_keep_remaining_long_keys_when_removing_descending() {
 #[test]
 fn remove_should_shrink_tree_when_removing_all_long_keys_descending() {
     let mut memory = MemoryPager::new();
-    let mut tree = BTree::create(&mut memory);
+    let mut tree = BTree::create(&mut memory).unwrap();
     let long_entries = insert_long_keys(&mut tree, &mut memory);
 
     remove_descending(&mut tree, &mut memory, &long_entries);
@@ -217,7 +217,7 @@ fn remove_should_keep_middle_child_between_full_siblings() {
 
     tree.remove(&mut memory, b"b2").unwrap();
 
-    assert_eq!(read(&memory, tree.root).key_count(), 3);
+    assert_eq!(read(&memory, tree.root).unwrap().key_count(), 3);
     assert_tree_matches(&tree, &memory, &expected);
 }
 
@@ -233,7 +233,7 @@ fn remove_should_keep_last_child_next_to_full_left_sibling() {
 
     tree.remove(&mut memory, b"b2").unwrap();
 
-    assert_eq!(read(&memory, tree.root).key_count(), 2);
+    assert_eq!(read(&memory, tree.root).unwrap().key_count(), 2);
     assert_tree_matches(&tree, &memory, &expected);
 }
 
@@ -249,7 +249,7 @@ fn remove_should_split_internal_node_when_parent_key_grows() {
     tree.remove(&mut memory, b"00001").unwrap();
 
     assert_eq!(tree_height(&tree, &memory), 3);
-    assert_eq!(read(&memory, tree.root).key_count(), 3);
+    assert_eq!(read(&memory, tree.root).unwrap().key_count(), 3);
     assert_tree_matches(&tree, &memory, &growing);
 }
 
@@ -325,12 +325,12 @@ fn store_leaf(memory: &mut MemoryPager, entries: &[Entry]) -> PageId {
     let entries: Vec<(&[u8], &[u8])> =
         entries.iter().map(|entry| (entry.key.as_slice(), entry.val.as_slice())).collect();
 
-    memory.store(Node::leaf(&entries).page())
+    memory.store(Node::leaf(&entries).page()).unwrap()
 }
 
 fn store_internal(memory: &mut MemoryPager, children: &[PageId]) -> PageId {
-    let first_keys: Vec<Vec<u8>> = children.iter().map(|&child| read(memory, child).key(0).to_vec()).collect();
+    let first_keys: Vec<Vec<u8>> = children.iter().map(|&child| read(memory, child).unwrap().key(0).to_vec()).collect();
     let children: Vec<ChildRef> = children.iter().zip(&first_keys).map(|(&id, key)| ChildRef { id, key }).collect();
 
-    memory.store(Node::internal(&children).page())
+    memory.store(Node::internal(&children).page()).unwrap()
 }

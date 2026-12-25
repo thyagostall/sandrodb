@@ -39,8 +39,8 @@ impl Kv {
 
         let (free, tree) = match meta_on_disk {
             None => {
-                let mut free = FreeList::create(&mut pager);
-                let tree = BTree::create(&mut RecyclePager::new(&mut pager, &mut free));
+                let mut free = FreeList::create(&mut pager)?;
+                let tree = BTree::create(&mut RecyclePager::new(&mut pager, &mut free))?;
 
                 (free, tree)
             }
@@ -56,25 +56,28 @@ impl Kv {
 
     pub fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
         let before = self.current_meta();
+        let inserted = self.tree.insert(&mut RecyclePager::new(&mut self.pager, &mut self.free), key, val);
 
-        self.tree.insert(&mut RecyclePager::new(&mut self.pager, &mut self.free), key, val)?;
-
-        self.commit_or_revert(before)
+        self.commit_or_revert(before, inserted)
     }
 
     pub fn remove(&mut self, key: &[u8]) -> Result<()> {
         let before = self.current_meta();
+        let removed = self.tree.remove(&mut RecyclePager::new(&mut self.pager, &mut self.free), key);
 
-        self.tree.remove(&mut RecyclePager::new(&mut self.pager, &mut self.free), key)?;
-
-        self.commit_or_revert(before)
+        self.commit_or_revert(before, removed)
     }
 
     fn current_meta(&self) -> Meta {
         Meta { root: self.tree.root(), flushed: self.pager.flushed(), free: self.free }
     }
 
-    fn commit_or_revert(&mut self, before: Meta) -> Result<()> {
+    fn commit_or_revert(&mut self, before: Meta, update: Result<()>) -> Result<()> {
+        if let Err(error) = update {
+            self.revert(before);
+            return Err(error);
+        }
+
         if self.failed {
             if let Err(error) = write_meta(self.pager.file(), before) {
                 self.revert(before);
@@ -190,6 +193,20 @@ mod tests {
     const ROUNDS: usize = 4;
 
     #[test]
+    fn get_should_fail_on_corrupt_page() {
+        let path = temp_path();
+        let mut db = Kv::open(&path).unwrap();
+        db.insert(b"a", b"1").unwrap();
+        let root = db.tree.root();
+        drop(db);
+        corrupt_page(&path, root);
+
+        let db = Kv::open(&path).unwrap();
+
+        assert!(matches!(db.get(b"a"), Err(Error::Corrupt)));
+    }
+
+    #[test]
     fn get_should_return_set_value() {
         let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
@@ -197,6 +214,23 @@ mod tests {
         db.insert(b"a", b"1").unwrap();
 
         assert_kv_get(&db, "a", "1");
+    }
+
+    #[test]
+    fn insert_should_keep_state_when_free_list_is_corrupt() {
+        let path = temp_path();
+        let mut db = Kv::open(&path).unwrap();
+        db.insert(b"a", b"1").unwrap();
+        db.insert(b"a", b"2").unwrap();
+        let [head_page, head_seq, ..] = db.free.to_disk();
+        drop(db);
+        zero_free_list_item(&path, PageId::new(head_page), head_seq);
+        let mut db = Kv::open(&path).unwrap();
+        let before = db.current_meta().encode();
+
+        assert!(matches!(db.insert(b"b", b"2"), Err(Error::Corrupt)));
+
+        assert_eq!(db.current_meta().encode(), before);
     }
 
     #[test]
@@ -446,6 +480,19 @@ mod tests {
         set_u64(&mut meta_page[24..], flushed);
 
         file.write_all_at(&meta_page, 0).unwrap();
+    }
+
+    fn corrupt_page(path: &Path, id: PageId) {
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+
+        file.write_all_at(&[0xFF, 0xFF], id.offset()).unwrap();
+    }
+
+    fn zero_free_list_item(path: &Path, list_page: PageId, seq: u64) {
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        let slot = seq % crate::free_list::CAPACITY;
+
+        file.write_all_at(&[0; 8], list_page.offset() + 8 + 8 * slot).unwrap();
     }
 
     fn assert_kv_get(db: &Kv, key: &str, val: &str) {

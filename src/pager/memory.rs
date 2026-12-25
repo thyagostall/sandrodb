@@ -1,4 +1,5 @@
 use super::{PageId, Pager};
+use crate::error::{Error, Result};
 use crate::node::Page;
 
 pub struct MemoryPager {
@@ -14,8 +15,11 @@ impl MemoryPager {
         self.pages.iter().filter(|page| page.is_some()).count() as u64
     }
 
-    fn page(&self, id: PageId) -> &Page {
-        self.pages.get(id.raw() as usize).and_then(Option::as_ref).expect("page is not stored")
+    fn slot(&mut self, id: PageId) -> Result<&mut Option<Box<Page>>> {
+        match self.pages.get_mut(id.raw() as usize) {
+            Some(slot @ Some(_)) => Ok(slot),
+            _ => Err(Error::Corrupt),
+        }
     }
 }
 
@@ -26,25 +30,22 @@ impl Default for MemoryPager {
 }
 
 impl Pager for MemoryPager {
-    fn get(&self, id: PageId) -> &Page {
-        self.page(id)
+    fn get(&self, id: PageId) -> Result<&Page> {
+        self.pages.get(id.raw() as usize).and_then(Option::as_deref).ok_or(Error::Corrupt)
     }
 
-    fn store(&mut self, page: &Page) -> PageId {
+    fn store(&mut self, page: &Page) -> Result<PageId> {
         self.pages.push(Some(Box::new(*page)));
-        PageId::new(self.pages.len() as u64 - 1)
+        Ok(PageId::new(self.pages.len() as u64 - 1))
     }
 
-    fn get_mut(&mut self, id: PageId) -> &mut Page {
-        self.page(id);
-
-        self.pages[id.raw() as usize].as_mut().unwrap()
+    fn get_mut(&mut self, id: PageId) -> Result<&mut Page> {
+        Ok(self.slot(id)?.as_deref_mut().unwrap())
     }
 
-    fn free(&mut self, id: PageId) {
-        self.page(id);
-
-        self.pages[id.raw() as usize] = None;
+    fn free(&mut self, id: PageId) -> Result<()> {
+        *self.slot(id)? = None;
+        Ok(())
     }
 }
 
@@ -57,12 +58,21 @@ mod tests {
     #[test]
     fn free_should_keep_other_pages() {
         let mut memory = MemoryPager::new();
-        let first = memory.store(&make_page(0xAA));
-        let second = memory.store(&make_page(0xBB));
+        let first = memory.store(&make_page(0xAA)).unwrap();
+        let second = memory.store(&make_page(0xBB)).unwrap();
 
-        memory.free(first);
+        memory.free(first).unwrap();
 
-        assert_eq!(memory.get(second)[PAGE_SIZE - 1], 0xBB);
+        assert_eq!(memory.get(second).unwrap()[PAGE_SIZE - 1], 0xBB);
+    }
+
+    #[test]
+    fn get_should_fail_for_freed_page() {
+        let mut memory = MemoryPager::new();
+        let id = memory.store(&make_page(0xAA)).unwrap();
+        memory.free(id).unwrap();
+
+        assert!(matches!(memory.get(id), Err(Error::Corrupt)));
     }
 
     #[test]
@@ -70,19 +80,19 @@ mod tests {
         let mut memory = MemoryPager::new();
         let page = make_page(0xAA);
 
-        let id = memory.store(&page);
+        let id = memory.store(&page).unwrap();
 
-        assert_eq!(memory.get(id), &page);
+        assert_eq!(memory.get(id).unwrap(), &page);
     }
 
     #[test]
     fn get_mut_should_change_stored_page() {
         let mut memory = MemoryPager::new();
-        let id = memory.store(&make_page(0xAA));
+        let id = memory.store(&make_page(0xAA)).unwrap();
 
-        memory.get_mut(id)[PAGE_SIZE - 1] = 0xBB;
+        memory.get_mut(id).unwrap()[PAGE_SIZE - 1] = 0xBB;
 
-        assert_eq!(memory.get(id)[PAGE_SIZE - 1], 0xBB);
+        assert_eq!(memory.get(id).unwrap()[PAGE_SIZE - 1], 0xBB);
     }
 
     #[test]
@@ -90,8 +100,8 @@ mod tests {
         let mut memory = MemoryPager::new();
         let page = make_page(0xAA);
 
-        let first = memory.store(&page);
-        let second = memory.store(&page);
+        let first = memory.store(&page).unwrap();
+        let second = memory.store(&page).unwrap();
 
         assert_eq!(first, PageId::new(1));
         assert_eq!(second, PageId::new(2));
@@ -102,11 +112,11 @@ mod tests {
         let mut memory = MemoryPager::new();
 
         for i in 1..=100u8 {
-            assert_eq!(memory.store(&make_page(i)), PageId::new(u64::from(i)));
+            assert_eq!(memory.store(&make_page(i)).unwrap(), PageId::new(u64::from(i)));
         }
 
         for i in 1..=100u8 {
-            assert_eq!(memory.get(PageId::new(u64::from(i)))[PAGE_SIZE - 1], i);
+            assert_eq!(memory.get(PageId::new(u64::from(i))).unwrap()[PAGE_SIZE - 1], i);
         }
     }
 }

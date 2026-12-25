@@ -1,3 +1,4 @@
+use crate::error::Result;
 use crate::node::{PAGE_SIZE, Page};
 
 pub mod file;
@@ -14,6 +15,10 @@ impl PageId {
         PageId(raw)
     }
 
+    pub fn from_raw(raw: u64) -> Option<PageId> {
+        (raw != 0).then_some(PageId(raw))
+    }
+
     pub fn from_disk(raw: u64, page_count: u64) -> Option<PageId> {
         (raw != 0 && raw < page_count).then_some(PageId(raw))
     }
@@ -28,8 +33,8 @@ impl PageId {
 }
 
 pub trait Pager {
-    fn get(&self, id: PageId) -> &Page;
-    fn store(&mut self, page: &Page) -> PageId;
-    fn get_mut(&mut self, id: PageId) -> &mut Page;
-    fn free(&mut self, id: PageId);
+    fn get(&self, id: PageId) -> Result<&Page>;
+    fn store(&mut self, page: &Page) -> Result<PageId>;
+    fn get_mut(&mut self, id: PageId) -> Result<&mut Page>;
+    fn free(&mut self, id: PageId) -> Result<()>;
 }

@@ -5,6 +5,7 @@ use std::os::unix::fs::FileExt;
 use memmap2::{Mmap, MmapOptions};
 
 use super::{PageId, Pager};
+use crate::error::{Error, Result};
 use crate::node::{PAGE_SIZE, Page};
 
 pub const FIRST_CHUNK_SIZE: u64 = 64 << 20;
@@ -94,13 +95,17 @@ impl FilePager {
 }
 
 impl Pager for FilePager {
-    fn get(&self, id: PageId) -> &Page {
+    fn get(&self, id: PageId) -> Result<&Page> {
         if let Some(index) = self.find_pending(id) {
-            return &self.pending[index].page;
+            return Ok(&self.pending[index].page);
         }
 
         let id = id.raw();
-        assert!(id < self.flushed);
+
+        if id >= self.flushed {
+            return Err(Error::Corrupt);
+        }
+
         let mut start = 0;
 
         for chunk in &self.chunks {
@@ -109,38 +114,40 @@ impl Pager for FilePager {
             if id < end {
                 let offset = ((id - start) * PAGE_SIZE as u64) as usize;
 
-                return chunk[offset..offset + PAGE_SIZE].try_into().unwrap();
+                return Ok(chunk[offset..offset + PAGE_SIZE].try_into().unwrap());
             }
 
             start = end;
         }
 
-        panic!("page is not mapped");
+        unreachable!("every flushed page is mapped");
     }
 
-    fn store(&mut self, page: &Page) -> PageId {
+    fn store(&mut self, page: &Page) -> Result<PageId> {
         let id = PageId::new(self.flushed + self.appended);
         self.appended += 1;
 
         self.pending.push(PendingPage { id, page: Box::new(*page) });
-        id
+        Ok(id)
     }
 
-    fn get_mut(&mut self, id: PageId) -> &mut Page {
+    fn get_mut(&mut self, id: PageId) -> Result<&mut Page> {
         let index = match self.find_pending(id) {
             Some(index) => index,
             None => {
-                let page = Box::new(*self.get(id));
+                let page = Box::new(*self.get(id)?);
 
                 self.pending.push(PendingPage { id, page });
                 self.pending.len() - 1
             }
         };
 
-        &mut self.pending[index].page
+        Ok(&mut self.pending[index].page)
     }
 
-    fn free(&mut self, _id: PageId) {}
+    fn free(&mut self, _id: PageId) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -152,6 +159,14 @@ mod tests {
     use crate::test_helpers::{make_page, open_temp_file, temp_path};
 
     #[test]
+    fn get_should_fail_past_flushed_pages() {
+        let file = open_temp_file();
+        let pager = FilePager::open(file.try_clone().unwrap(), 2).unwrap();
+
+        assert!(matches!(pager.get(PageId::new(2)), Err(Error::Corrupt)));
+    }
+
+    #[test]
     fn get_should_read_pages_already_in_file() {
         let file = open_temp_file();
 
@@ -161,9 +176,9 @@ mod tests {
 
         let pager = FilePager::open(file.try_clone().unwrap(), 4).unwrap();
 
-        assert_eq!(pager.get(PageId::new(1))[PAGE_SIZE - 1], 0xAA);
-        assert_eq!(pager.get(PageId::new(2))[PAGE_SIZE - 1], 0xBB);
-        assert_eq!(pager.get(PageId::new(3))[PAGE_SIZE - 1], 0xCC);
+        assert_eq!(pager.get(PageId::new(1)).unwrap()[PAGE_SIZE - 1], 0xAA);
+        assert_eq!(pager.get(PageId::new(2)).unwrap()[PAGE_SIZE - 1], 0xBB);
+        assert_eq!(pager.get(PageId::new(3)).unwrap()[PAGE_SIZE - 1], 0xCC);
     }
 
     #[test]
@@ -171,9 +186,9 @@ mod tests {
         let file = open_temp_file();
         let mut pager = FilePager::open(file.try_clone().unwrap(), 1).unwrap();
 
-        let id = pager.store(&make_page(0xAA));
+        let id = pager.store(&make_page(0xAA)).unwrap();
 
-        assert_eq!(pager.get(id)[PAGE_SIZE - 1], 0xAA);
+        assert_eq!(pager.get(id).unwrap()[PAGE_SIZE - 1], 0xAA);
     }
 
     #[test]
@@ -183,33 +198,33 @@ mod tests {
         write_page_marker(&file, 1, 0xAA);
         let mut pager = FilePager::open(file.try_clone().unwrap(), 2).unwrap();
 
-        pager.get_mut(PageId::new(1))[PAGE_SIZE - 1] = 0xBB;
+        pager.get_mut(PageId::new(1)).unwrap()[PAGE_SIZE - 1] = 0xBB;
 
-        assert_eq!(pager.get(PageId::new(1))[PAGE_SIZE - 1], 0xBB);
+        assert_eq!(pager.get(PageId::new(1)).unwrap()[PAGE_SIZE - 1], 0xBB);
     }
 
     #[test]
     fn get_should_read_written_pages_through_mapping() {
         let file = open_temp_file();
         let mut pager = FilePager::open(file.try_clone().unwrap(), 1).unwrap();
-        let id = pager.store(&make_page(0xAA));
+        let id = pager.store(&make_page(0xAA)).unwrap();
 
         pager.write().unwrap();
 
-        assert_eq!(pager.get(id)[PAGE_SIZE - 1], 0xAA);
+        assert_eq!(pager.get(id).unwrap()[PAGE_SIZE - 1], 0xAA);
     }
 
     #[test]
     fn get_should_read_written_pages_after_reopen() {
         let file = open_temp_file();
         let mut pager = FilePager::open(file.try_clone().unwrap(), 1).unwrap();
-        let id = pager.store(&make_page(0xAA));
+        let id = pager.store(&make_page(0xAA)).unwrap();
         pager.write().unwrap();
         drop(pager);
 
         let pager = FilePager::open(file.try_clone().unwrap(), 2).unwrap();
 
-        assert_eq!(pager.get(id)[PAGE_SIZE - 1], 0xAA);
+        assert_eq!(pager.get(id).unwrap()[PAGE_SIZE - 1], 0xAA);
     }
 
     #[test]
@@ -222,8 +237,8 @@ mod tests {
 
         let pager = FilePager::open(file.try_clone().unwrap(), last + 1).unwrap();
 
-        assert_eq!(pager.get(PageId::new(1))[PAGE_SIZE - 1], 0xAA);
-        assert_eq!(pager.get(PageId::new(last))[PAGE_SIZE - 1], 0xBB);
+        assert_eq!(pager.get(PageId::new(1)).unwrap()[PAGE_SIZE - 1], 0xAA);
+        assert_eq!(pager.get(PageId::new(last)).unwrap()[PAGE_SIZE - 1], 0xBB);
     }
 
     #[test]
@@ -233,7 +248,7 @@ mod tests {
         write_page_marker(&file, 1, 0xAA);
         let mut pager = FilePager::open(file.try_clone().unwrap(), 2).unwrap();
 
-        pager.get_mut(PageId::new(1))[PAGE_SIZE - 1] = 0xBB;
+        pager.get_mut(PageId::new(1)).unwrap()[PAGE_SIZE - 1] = 0xBB;
 
         assert_eq!(marker_on_disk(&file, 1), 0xAA);
     }
@@ -245,8 +260,8 @@ mod tests {
         write_page_marker(&file, 1, 0xAA);
         let mut pager = FilePager::open(file.try_clone().unwrap(), 2).unwrap();
 
-        let first = pager.get_mut(PageId::new(1)).as_ptr();
-        let second = pager.get_mut(PageId::new(1)).as_ptr();
+        let first = pager.get_mut(PageId::new(1)).unwrap().as_ptr();
+        let second = pager.get_mut(PageId::new(1)).unwrap().as_ptr();
 
         assert_eq!(first, second);
     }
@@ -267,8 +282,8 @@ mod tests {
         let mut pager = FilePager::open(file.try_clone().unwrap(), 2).unwrap();
         let page = make_page(0xBB);
 
-        let first = pager.store(&page);
-        let second = pager.store(&page);
+        let first = pager.store(&page).unwrap();
+        let second = pager.store(&page).unwrap();
 
         assert_eq!(first, PageId::new(2));
         assert_eq!(second, PageId::new(3));
@@ -284,14 +299,14 @@ mod tests {
         pager.write().unwrap();
 
         assert_eq!(pager.flushed, 2);
-        assert_eq!(pager.get(PageId::new(1))[PAGE_SIZE - 1], 0xAA);
+        assert_eq!(pager.get(PageId::new(1)).unwrap()[PAGE_SIZE - 1], 0xAA);
     }
 
     #[test]
     fn write_should_fail_on_read_only_file() {
         let file = open_read_only_temp_file();
         let mut pager = FilePager::open(file.try_clone().unwrap(), 1).unwrap();
-        pager.store(&make_page(0xAA));
+        pager.store(&make_page(0xAA)).unwrap();
 
         assert!(pager.write().is_err());
     }
@@ -300,7 +315,7 @@ mod tests {
     fn write_should_keep_pending_pages_on_failure() {
         let file = open_read_only_temp_file();
         let mut pager = FilePager::open(file.try_clone().unwrap(), 1).unwrap();
-        pager.store(&make_page(0xAA));
+        pager.store(&make_page(0xAA)).unwrap();
 
         let _ = pager.write();
 
@@ -312,8 +327,8 @@ mod tests {
     fn write_should_append_new_pages_to_file() {
         let file = open_temp_file();
         let mut pager = FilePager::open(file.try_clone().unwrap(), 1).unwrap();
-        pager.store(&make_page(0xAA));
-        pager.store(&make_page(0xBB));
+        pager.store(&make_page(0xAA)).unwrap();
+        pager.store(&make_page(0xBB)).unwrap();
 
         pager.write().unwrap();
 
@@ -326,8 +341,8 @@ mod tests {
         let file = open_temp_file();
         let mut pager = FilePager::open(file.try_clone().unwrap(), 1).unwrap();
         let page = make_page(0xAA);
-        pager.store(&page);
-        pager.store(&page);
+        pager.store(&page).unwrap();
+        pager.store(&page).unwrap();
 
         pager.write().unwrap();
 
@@ -341,7 +356,7 @@ mod tests {
 
         write_page_marker(&file, 1, 0xAA);
         let mut pager = FilePager::open(file.try_clone().unwrap(), 2).unwrap();
-        pager.get_mut(PageId::new(1))[PAGE_SIZE - 1] = 0xBB;
+        pager.get_mut(PageId::new(1)).unwrap()[PAGE_SIZE - 1] = 0xBB;
 
         pager.write().unwrap();
 
@@ -354,7 +369,7 @@ mod tests {
 
         write_page_marker(&file, 1, 0xAA);
         let mut pager = FilePager::open(file.try_clone().unwrap(), 2).unwrap();
-        pager.get_mut(PageId::new(1))[PAGE_SIZE - 1] = 0xBB;
+        pager.get_mut(PageId::new(1)).unwrap()[PAGE_SIZE - 1] = 0xBB;
 
         pager.write().unwrap();
 
@@ -369,16 +384,16 @@ mod tests {
         let page = make_page(0xAA);
 
         for _ in 0..count {
-            pager.store(&page);
+            pager.store(&page).unwrap();
         }
 
-        let last = pager.store(&make_page(0xBB)).raw();
+        let last = pager.store(&make_page(0xBB)).unwrap().raw();
 
         pager.write().unwrap();
 
         assert_eq!(pager.chunks.len(), 2);
-        assert_eq!(pager.get(PageId::new(1))[PAGE_SIZE - 1], 0xAA);
-        assert_eq!(pager.get(PageId::new(last))[PAGE_SIZE - 1], 0xBB);
+        assert_eq!(pager.get(PageId::new(1)).unwrap()[PAGE_SIZE - 1], 0xAA);
+        assert_eq!(pager.get(PageId::new(last)).unwrap()[PAGE_SIZE - 1], 0xBB);
     }
 
     fn write_page_marker(file: &File, id: u64, marker: u8) {

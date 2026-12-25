@@ -1,4 +1,5 @@
 use crate::bytes::{get_u16, get_u64, set_u16, set_u64};
+use crate::error::{Error, Result};
 use crate::pager::PageId;
 
 pub const PAGE_SIZE: usize = 4096;
@@ -40,15 +41,11 @@ pub struct ChildRef<'a> {
 }
 
 impl<B: AsRef<[u8]>> Node<B> {
-    pub fn new(data: B) -> Node<B> {
-        Node { data }
-    }
-
     pub fn node_type(&self) -> NodeType {
         match get_u16(&self.bytes()[TYPE_POS..]) {
             1 => NodeType::Internal,
             2 => NodeType::Leaf,
-            other => panic!("unknown node type {other}"),
+            other => unreachable!("node type {other} is rejected when the node is read"),
         }
     }
 
@@ -85,7 +82,7 @@ impl<B: AsRef<[u8]>> Node<B> {
         self.kv_pos(self.key_count())
     }
 
-    pub fn find_position(&self, key: &[u8]) -> Result<usize, usize> {
+    pub fn find_position(&self, key: &[u8]) -> std::result::Result<usize, usize> {
         for i in 0..self.key_count() {
             let existing = self.key(i);
 
@@ -180,12 +177,66 @@ impl<B: AsRef<[u8]>> Node<B> {
         HEADER_SIZE + POINTER_SIZE * self.key_count() + OFFSET_SIZE * (i - 1)
     }
 
+    fn is_valid(&self) -> bool {
+        let len = self.bytes().len();
+
+        if len < HEADER_SIZE {
+            return false;
+        }
+
+        let node_type = get_u16(&self.bytes()[TYPE_POS..]);
+        let is_internal = node_type == NodeType::Internal as u16;
+
+        if !is_internal && node_type != NodeType::Leaf as u16 {
+            return false;
+        }
+
+        let count = self.key_count();
+        let kvs_start = HEADER_SIZE + (POINTER_SIZE + OFFSET_SIZE) * count;
+        let mut offset = 0;
+
+        if kvs_start > len {
+            return false;
+        }
+
+        for i in 0..count {
+            let kv = kvs_start + offset;
+
+            if kv + KV_SIZES_SIZE > len {
+                return false;
+            }
+
+            let key_len = usize::from(get_u16(&self.bytes()[kv + KV_KEY_LEN_POS..]));
+            let val_len = usize::from(get_u16(&self.bytes()[kv + KV_VAL_LEN_POS..]));
+            offset += KV_SIZES_SIZE + key_len + val_len;
+
+            let entry_fits = kvs_start + offset <= len && self.offset(i + 1) == offset;
+            let child_valid = !is_internal || self.ptr(i) != 0;
+
+            if !entry_fits || !child_valid {
+                return false;
+            }
+        }
+
+        true
+    }
+
     fn bytes(&self) -> &[u8] {
         self.data.as_ref()
     }
 }
 
 impl<'a> Node<&'a [u8]> {
+    pub fn read(data: &'a [u8]) -> Result<Node<&'a [u8]>> {
+        let node = Node { data };
+
+        if !node.is_valid() {
+            return Err(Error::Corrupt);
+        }
+
+        Ok(node)
+    }
+
     pub fn into_val(self, i: usize) -> &'a [u8] {
         let (key_start, key_len, val_len) = self.kv_layout(i);
         let val_start = key_start + key_len;
@@ -601,6 +652,48 @@ mod tests {
         let page = node.page();
 
         assert_eq!(page[..node.size()], node.data[..node.size()]);
+    }
+
+    #[test]
+    fn read_should_reject_unknown_type() {
+        let mut node = build_old_node();
+        node.data[TYPE_POS] = 9;
+
+        assert!(matches!(Node::read(&node.data), Err(Error::Corrupt)));
+    }
+
+    #[test]
+    fn read_should_reject_key_count_past_page() {
+        let mut node = build_old_node();
+        node.data[KEY_COUNT_POS..KEY_COUNT_POS + 2].copy_from_slice(&u16::MAX.to_le_bytes());
+
+        assert!(matches!(Node::read(&node.data[..PAGE_SIZE]), Err(Error::Corrupt)));
+    }
+
+    #[test]
+    fn read_should_reject_entry_past_page() {
+        let mut node = Node::leaf(&[(b"a", b"1")]);
+        let key_len_pos = HEADER_SIZE + POINTER_SIZE + OFFSET_SIZE + KV_KEY_LEN_POS;
+        node.data[key_len_pos..key_len_pos + 2].copy_from_slice(&u16::MAX.to_le_bytes());
+
+        assert!(matches!(Node::read(&node.data[..PAGE_SIZE]), Err(Error::Corrupt)));
+    }
+
+    #[test]
+    fn read_should_reject_internal_child_zero() {
+        let mut node = build_internal_node();
+        node.set_ptr(1, 0);
+
+        assert!(matches!(Node::read(&node.data), Err(Error::Corrupt)));
+    }
+
+    #[test]
+    fn read_should_accept_built_node() {
+        let node = build_internal_node();
+
+        let read = Node::read(&node.data).unwrap();
+
+        assert_child(&read, 1, 9, "f");
     }
 
     #[test]

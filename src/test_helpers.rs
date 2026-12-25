@@ -85,7 +85,7 @@ pub fn assert_tree_matches(tree: &BTree, memory: &MemoryPager, expected: &[Entry
 }
 
 fn read(pager: &impl Pager, id: PageId) -> Node<&[u8]> {
-    Node::new(pager.get(id).as_slice())
+    Node::read(pager.get(id).unwrap()).unwrap()
 }
 
 fn walk_node(walk: &mut TreeWalk, id: PageId, low: &[u8], high: Option<&[u8]>, depth: usize) {
