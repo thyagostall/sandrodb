@@ -1,7 +1,6 @@
-use std::fs::{self, File, OpenOptions};
-use std::ops::Deref;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::fs::File;
+
+use tempfile::{NamedTempFile, TempPath};
 
 use crate::btree::BTree;
 use crate::node::{self, INTERNAL, LEAF, MAX_KEY_SIZE, MAX_VAL_SIZE, PAGE_SIZE};
@@ -130,45 +129,10 @@ fn walk_node(walk: &mut TreeWalk, id: u64, low: &[u8], high: Option<&[u8]>, dept
     }
 }
 
-pub fn temp_path() -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("sandrodb-test-{}-{n}", std::process::id()))
+pub fn temp_path() -> TempPath {
+    NamedTempFile::new().unwrap().into_temp_path()
 }
 
 pub fn open_temp_file() -> File {
-    let path = temp_path();
-    let file = OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
-
-    fs::remove_file(&path).unwrap();
-    file
-}
-
-pub struct TempPath(PathBuf);
-
-impl TempPath {
-    pub fn new() -> TempPath {
-        TempPath(temp_path())
-    }
-}
-
-impl Deref for TempPath {
-    type Target = Path;
-
-    fn deref(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl AsRef<Path> for TempPath {
-    fn as_ref(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempPath {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
+    tempfile::tempfile().unwrap()
 }

@@ -1,6 +1,8 @@
+use std::fs::File;
 use std::io;
-use std::os::fd::RawFd;
-use std::ptr;
+use std::os::unix::fs::FileExt;
+
+use memmap2::{Mmap, MmapOptions};
 
 use super::{Pager, assert_fits_in_page, assert_valid_id};
 use crate::node::PAGE_SIZE;
@@ -11,9 +13,9 @@ const _: () =
     assert!(FIRST_CHUNK_SIZE.is_multiple_of(PAGE_SIZE as u64), "a page must never be split across two chunks");
 
 pub struct FilePager {
-    fd: RawFd,
+    file: File,
 
-    chunks: Vec<Chunk>,
+    chunks: Vec<Mmap>,
     chunks_byte_size: u64,
 
     pub flushed: u64,
@@ -22,30 +24,29 @@ pub struct FilePager {
     pending: Vec<PendingPage>,
 }
 
-struct Chunk {
-    data: *const u8,
-    size: u64,
-}
-
 struct PendingPage {
     id: u64,
     page: Vec<u8>,
 }
 
 impl FilePager {
-    pub fn open(fd: RawFd, flushed: u64) -> io::Result<FilePager> {
-        let mut file =
-            FilePager { fd, chunks: Vec::new(), chunks_byte_size: 0, flushed, appended: 0, pending: Vec::new() };
+    pub fn open(file: File, flushed: u64) -> io::Result<FilePager> {
+        let mut pager =
+            FilePager { file, chunks: Vec::new(), chunks_byte_size: 0, flushed, appended: 0, pending: Vec::new() };
 
-        file.extend_mapping(flushed * PAGE_SIZE as u64)?;
-        Ok(file)
+        pager.extend_mapping(flushed * PAGE_SIZE as u64)?;
+        Ok(pager)
+    }
+
+    pub fn file(&self) -> &File {
+        &self.file
     }
 
     pub fn write(&mut self) -> io::Result<()> {
         self.extend_mapping((self.flushed + self.appended) * PAGE_SIZE as u64)?;
 
         for pending in &self.pending {
-            write_page(self.fd, pending)?;
+            self.file.write_all_at(&pending.page, pending.id * PAGE_SIZE as u64)?;
         }
 
         self.flushed += self.appended;
@@ -69,23 +70,11 @@ impl FilePager {
             alloc *= 2;
         }
 
-        // SAFETY: a fresh read-only mapping; it stays valid until drop unmaps it.
-        let data = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                alloc as usize,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                self.fd,
-                self.chunks_byte_size as libc::off_t,
-            )
-        };
+        // SAFETY: the file is only written through this pager, and only by write, which
+        // takes &mut self, so no page borrowed from the mapping can change underneath.
+        let chunk = unsafe { MmapOptions::new().offset(self.chunks_byte_size).len(alloc as usize).map(&self.file)? };
 
-        if data == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-
-        self.chunks.push(Chunk { data: data as *const u8, size: alloc });
+        self.chunks.push(chunk);
         self.chunks_byte_size += alloc;
         Ok(())
     }
@@ -112,13 +101,12 @@ impl Pager for FilePager {
         let mut start = 0;
 
         for chunk in &self.chunks {
-            let end = start + chunk.size / PAGE_SIZE as u64;
+            let end = start + chunk.len() as u64 / PAGE_SIZE as u64;
 
             if id < end {
                 let offset = ((id - start) * PAGE_SIZE as u64) as usize;
 
-                // SAFETY: the page lies inside this chunk, which is mapped while self lives.
-                return unsafe { std::slice::from_raw_parts(chunk.data.add(offset), PAGE_SIZE) };
+                return &chunk[offset..offset + PAGE_SIZE];
             }
 
             start = end;
@@ -156,41 +144,9 @@ impl Pager for FilePager {
     fn free(&mut self, _id: u64) {}
 }
 
-impl Drop for FilePager {
-    fn drop(&mut self) {
-        for chunk in &self.chunks {
-            // SAFETY: each chunk was mapped by extend_mapping with this size.
-            unsafe { libc::munmap(chunk.data as *mut libc::c_void, chunk.size as usize) };
-        }
-    }
-}
-
-fn write_page(fd: RawFd, pending: &PendingPage) -> io::Result<()> {
-    let offset = pending.id * PAGE_SIZE as u64;
-    let mut written = 0;
-
-    while written < PAGE_SIZE {
-        let rest = &pending.page[written..];
-
-        // SAFETY: rest is a live buffer of rest.len() bytes.
-        let n = unsafe {
-            libc::pwrite(fd, rest.as_ptr() as *const libc::c_void, rest.len(), (offset + written as u64) as libc::off_t)
-        };
-
-        if n <= 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        written += n as usize;
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use std::fs::File;
-    use std::os::fd::AsRawFd;
+    use std::fs::{File, OpenOptions};
     use std::os::unix::fs::FileExt;
 
     use super::*;
@@ -204,7 +160,7 @@ mod tests {
         write_page_marker(&file, 2, 0xBB);
         write_page_marker(&file, 3, 0xCC);
 
-        let pager = FilePager::open(file.as_raw_fd(), 4).unwrap();
+        let pager = FilePager::open(file.try_clone().unwrap(), 4).unwrap();
 
         assert_eq!(pager.get(1)[PAGE_SIZE - 1], 0xAA);
         assert_eq!(pager.get(2)[PAGE_SIZE - 1], 0xBB);
@@ -214,7 +170,7 @@ mod tests {
     #[test]
     fn get_should_read_new_pages_before_write() {
         let file = open_temp_file();
-        let mut pager = FilePager::open(file.as_raw_fd(), 1).unwrap();
+        let mut pager = FilePager::open(file.try_clone().unwrap(), 1).unwrap();
 
         let id = pager.store(&make_page(0xAA));
 
@@ -226,7 +182,7 @@ mod tests {
         let file = open_temp_file();
 
         write_page_marker(&file, 1, 0xAA);
-        let mut pager = FilePager::open(file.as_raw_fd(), 2).unwrap();
+        let mut pager = FilePager::open(file.try_clone().unwrap(), 2).unwrap();
 
         pager.get_mut(1)[PAGE_SIZE - 1] = 0xBB;
 
@@ -236,7 +192,7 @@ mod tests {
     #[test]
     fn get_should_read_written_pages_through_mapping() {
         let file = open_temp_file();
-        let mut pager = FilePager::open(file.as_raw_fd(), 1).unwrap();
+        let mut pager = FilePager::open(file.try_clone().unwrap(), 1).unwrap();
         let id = pager.store(&make_page(0xAA));
 
         pager.write().unwrap();
@@ -247,12 +203,12 @@ mod tests {
     #[test]
     fn get_should_read_written_pages_after_reopen() {
         let file = open_temp_file();
-        let mut pager = FilePager::open(file.as_raw_fd(), 1).unwrap();
+        let mut pager = FilePager::open(file.try_clone().unwrap(), 1).unwrap();
         let id = pager.store(&make_page(0xAA));
         pager.write().unwrap();
         drop(pager);
 
-        let pager = FilePager::open(file.as_raw_fd(), 2).unwrap();
+        let pager = FilePager::open(file.try_clone().unwrap(), 2).unwrap();
 
         assert_eq!(pager.get(id)[PAGE_SIZE - 1], 0xAA);
     }
@@ -265,7 +221,7 @@ mod tests {
         write_page_marker(&file, 1, 0xAA);
         write_page_marker(&file, last, 0xBB);
 
-        let pager = FilePager::open(file.as_raw_fd(), last + 1).unwrap();
+        let pager = FilePager::open(file.try_clone().unwrap(), last + 1).unwrap();
 
         assert_eq!(pager.get(1)[PAGE_SIZE - 1], 0xAA);
         assert_eq!(pager.get(last)[PAGE_SIZE - 1], 0xBB);
@@ -276,7 +232,7 @@ mod tests {
         let file = open_temp_file();
 
         write_page_marker(&file, 1, 0xAA);
-        let mut pager = FilePager::open(file.as_raw_fd(), 2).unwrap();
+        let mut pager = FilePager::open(file.try_clone().unwrap(), 2).unwrap();
 
         pager.get_mut(1)[PAGE_SIZE - 1] = 0xBB;
 
@@ -288,7 +244,7 @@ mod tests {
         let file = open_temp_file();
 
         write_page_marker(&file, 1, 0xAA);
-        let mut pager = FilePager::open(file.as_raw_fd(), 2).unwrap();
+        let mut pager = FilePager::open(file.try_clone().unwrap(), 2).unwrap();
 
         let first = pager.get_mut(1).as_ptr();
         let second = pager.get_mut(1).as_ptr();
@@ -297,8 +253,11 @@ mod tests {
     }
 
     #[test]
-    fn open_should_fail_on_bad_file() {
-        assert!(FilePager::open(-1, 1).is_err());
+    fn open_should_fail_on_write_only_file() {
+        let path = temp_path();
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+
+        assert!(FilePager::open(file, 1).is_err());
     }
 
     #[test]
@@ -306,7 +265,7 @@ mod tests {
         let file = open_temp_file();
 
         write_page_marker(&file, 1, 0xAA);
-        let mut pager = FilePager::open(file.as_raw_fd(), 2).unwrap();
+        let mut pager = FilePager::open(file.try_clone().unwrap(), 2).unwrap();
         let page = make_page(0xBB);
 
         let first = pager.store(&page);
@@ -319,7 +278,7 @@ mod tests {
     #[test]
     fn store_should_copy_page() {
         let file = open_temp_file();
-        let mut pager = FilePager::open(file.as_raw_fd(), 1).unwrap();
+        let mut pager = FilePager::open(file.try_clone().unwrap(), 1).unwrap();
         let mut page = make_page(0xAA);
 
         let id = pager.store(&page);
@@ -333,7 +292,7 @@ mod tests {
         let file = open_temp_file();
 
         write_page_marker(&file, 1, 0xAA);
-        let mut pager = FilePager::open(file.as_raw_fd(), 2).unwrap();
+        let mut pager = FilePager::open(file.try_clone().unwrap(), 2).unwrap();
 
         pager.write().unwrap();
 
@@ -344,7 +303,7 @@ mod tests {
     #[test]
     fn write_should_fail_on_read_only_file() {
         let file = open_read_only_temp_file();
-        let mut pager = FilePager::open(file.as_raw_fd(), 1).unwrap();
+        let mut pager = FilePager::open(file.try_clone().unwrap(), 1).unwrap();
         pager.store(&make_page(0xAA));
 
         assert!(pager.write().is_err());
@@ -353,7 +312,7 @@ mod tests {
     #[test]
     fn write_should_keep_pending_pages_on_failure() {
         let file = open_read_only_temp_file();
-        let mut pager = FilePager::open(file.as_raw_fd(), 1).unwrap();
+        let mut pager = FilePager::open(file.try_clone().unwrap(), 1).unwrap();
         pager.store(&make_page(0xAA));
 
         let _ = pager.write();
@@ -365,7 +324,7 @@ mod tests {
     #[test]
     fn write_should_append_new_pages_to_file() {
         let file = open_temp_file();
-        let mut pager = FilePager::open(file.as_raw_fd(), 1).unwrap();
+        let mut pager = FilePager::open(file.try_clone().unwrap(), 1).unwrap();
         pager.store(&make_page(0xAA));
         pager.store(&make_page(0xBB));
 
@@ -378,7 +337,7 @@ mod tests {
     #[test]
     fn write_should_advance_flushed_by_new_pages() {
         let file = open_temp_file();
-        let mut pager = FilePager::open(file.as_raw_fd(), 1).unwrap();
+        let mut pager = FilePager::open(file.try_clone().unwrap(), 1).unwrap();
         let page = make_page(0xAA);
         pager.store(&page);
         pager.store(&page);
@@ -394,7 +353,7 @@ mod tests {
         let file = open_temp_file();
 
         write_page_marker(&file, 1, 0xAA);
-        let mut pager = FilePager::open(file.as_raw_fd(), 2).unwrap();
+        let mut pager = FilePager::open(file.try_clone().unwrap(), 2).unwrap();
         pager.get_mut(1)[PAGE_SIZE - 1] = 0xBB;
 
         pager.write().unwrap();
@@ -407,7 +366,7 @@ mod tests {
         let file = open_temp_file();
 
         write_page_marker(&file, 1, 0xAA);
-        let mut pager = FilePager::open(file.as_raw_fd(), 2).unwrap();
+        let mut pager = FilePager::open(file.try_clone().unwrap(), 2).unwrap();
         pager.get_mut(1)[PAGE_SIZE - 1] = 0xBB;
 
         pager.write().unwrap();
@@ -419,7 +378,7 @@ mod tests {
     fn write_should_add_chunk_past_first_chunk() {
         let count = FIRST_CHUNK_SIZE / PAGE_SIZE as u64;
         let file = open_temp_file();
-        let mut pager = FilePager::open(file.as_raw_fd(), 1).unwrap();
+        let mut pager = FilePager::open(file.try_clone().unwrap(), 1).unwrap();
         let page = make_page(0xAA);
 
         for _ in 0..count {
@@ -440,12 +399,7 @@ mod tests {
     }
 
     fn open_read_only_temp_file() -> File {
-        let path = temp_path();
-        File::create(&path).unwrap();
-
-        let file = File::open(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        file
+        File::open(temp_path()).unwrap()
     }
 
     fn marker_on_disk(file: &File, id: u64) -> u8 {

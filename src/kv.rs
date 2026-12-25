@@ -1,6 +1,5 @@
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -17,7 +16,6 @@ pub const FORMAT_VERSION: u64 = 2;
 pub const META_SIZE: usize = 64;
 
 pub struct Kv {
-    file: File,
     pager: FilePager,
     free: FreeList,
     tree: BTree,
@@ -40,7 +38,7 @@ impl Kv {
         let file_size = file.metadata()?.len();
         let meta_on_disk = if file_size > 0 { Some(read_meta(&file, file_size)?) } else { None };
 
-        let mut pager = FilePager::open(file.as_raw_fd(), meta_on_disk.map_or(1, |meta| meta.flushed))?;
+        let mut pager = FilePager::open(file, meta_on_disk.map_or(1, |meta| meta.flushed))?;
 
         let (free, tree) = match meta_on_disk {
             None => {
@@ -62,7 +60,7 @@ impl Kv {
             }
         };
 
-        Ok(Kv { file, pager, free, tree, failed: false })
+        Ok(Kv { pager, free, tree, failed: false })
     }
 
     pub fn get(&self, key: &[u8]) -> Result<&[u8]> {
@@ -98,7 +96,7 @@ impl Kv {
 
     fn commit_or_revert(&mut self, before: Meta) -> Result<()> {
         if self.failed {
-            if let Err(error) = write_meta(&self.file, before) {
+            if let Err(error) = write_meta(self.pager.file(), before) {
                 self.revert(before);
                 return Err(error.into());
             }
@@ -127,9 +125,9 @@ impl Kv {
 
     fn commit(&mut self) -> io::Result<()> {
         self.pager.write()?;
-        self.file.sync_all()?;
+        self.pager.file().sync_all()?;
 
-        write_meta(&self.file, self.current_meta())
+        write_meta(self.pager.file(), self.current_meta())
     }
 }
 
@@ -205,10 +203,10 @@ fn encode_meta(meta_to_write: Meta) -> [u8; META_SIZE] {
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::RawFd;
+    use std::os::fd::{AsRawFd, RawFd};
 
     use super::*;
-    use crate::test_helpers::{TempPath, assert_tree_empty};
+    use crate::test_helpers::{assert_tree_empty, temp_path};
 
     const MANY: usize = 2000;
     const REWRITE_KEYS: usize = 500;
@@ -216,7 +214,7 @@ mod tests {
 
     #[test]
     fn get_should_return_set_value() {
-        let path = TempPath::new();
+        let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
 
         db.insert(b"a", b"1").unwrap();
@@ -226,7 +224,7 @@ mod tests {
 
     #[test]
     fn insert_should_reject_invalid_key() {
-        let path = TempPath::new();
+        let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
 
         assert!(matches!(db.insert(b"", b"1"), Err(Error::KeyInvalid)));
@@ -234,7 +232,7 @@ mod tests {
 
     #[test]
     fn insert_should_persist_value() {
-        let path = TempPath::new();
+        let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
         db.insert(b"a", b"1").unwrap();
         db.insert(b"b", b"2").unwrap();
@@ -248,7 +246,7 @@ mod tests {
 
     #[test]
     fn insert_should_persist_many_keys() {
-        let path = TempPath::new();
+        let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
 
         for i in 0..MANY {
@@ -266,13 +264,13 @@ mod tests {
 
     #[test]
     fn insert_should_write_meta_page() {
-        let path = TempPath::new();
+        let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
         let mut meta = [0; META_SIZE];
 
         db.insert(b"a", b"1").unwrap();
 
-        db.file.read_exact_at(&mut meta, 0).unwrap();
+        db.pager.file().read_exact_at(&mut meta, 0).unwrap();
         assert_eq!(&meta[..8], b"SandroDB");
         assert_eq!(get_u64(&meta[8..]), 2);
         assert_eq!(get_u64(&meta[16..]), db.tree.root);
@@ -285,7 +283,7 @@ mod tests {
 
     #[test]
     fn insert_should_keep_old_value_on_failure() {
-        let path = TempPath::new();
+        let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
         db.insert(b"a", b"1").unwrap();
         let saved_fd = vassourate_writes(&db, &path);
@@ -299,7 +297,7 @@ mod tests {
 
     #[test]
     fn insert_should_not_persist_failed_value() {
-        let path = TempPath::new();
+        let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
         db.insert(b"a", b"1").unwrap();
         let saved_fd = vassourate_writes(&db, &path);
@@ -317,7 +315,7 @@ mod tests {
 
     #[test]
     fn insert_should_work_after_failure_clears() {
-        let path = TempPath::new();
+        let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
         db.insert(b"a", b"1").unwrap();
         let saved_fd = vassourate_writes(&db, &path);
@@ -331,7 +329,7 @@ mod tests {
 
     #[test]
     fn insert_should_restore_free_list_on_failure() {
-        let path = TempPath::new();
+        let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
         rewrite_keys(&mut db, 0);
         rewrite_keys(&mut db, 1);
@@ -347,7 +345,7 @@ mod tests {
 
     #[test]
     fn insert_should_reuse_pages() {
-        let path = TempPath::new();
+        let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
         rewrite_keys(&mut db, 0);
         rewrite_keys(&mut db, 1);
@@ -362,7 +360,7 @@ mod tests {
 
     #[test]
     fn insert_should_persist_reused_pages() {
-        let path = TempPath::new();
+        let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
 
         for round in 0..ROUNDS {
@@ -378,7 +376,7 @@ mod tests {
 
     #[test]
     fn insert_should_reuse_pages_after_reopen() {
-        let path = TempPath::new();
+        let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
         rewrite_keys(&mut db, 0);
         rewrite_keys(&mut db, 1);
@@ -400,7 +398,7 @@ mod tests {
 
     #[test]
     fn open_should_reject_wrong_magic() {
-        let path = TempPath::new();
+        let path = temp_path();
 
         write_meta_page(&path, b"NotADB!!", 1, 2);
 
@@ -409,7 +407,7 @@ mod tests {
 
     #[test]
     fn open_should_reject_truncated_file() {
-        let path = TempPath::new();
+        let path = temp_path();
 
         write_meta_page(&path, MAGIC, 1, 100);
 
@@ -418,7 +416,7 @@ mod tests {
 
     #[test]
     fn open_should_create_empty_database() {
-        let path = TempPath::new();
+        let path = temp_path();
 
         let db = Kv::open(&path).unwrap();
 
@@ -427,7 +425,7 @@ mod tests {
 
     #[test]
     fn remove_should_reject_invalid_key() {
-        let path = TempPath::new();
+        let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
 
         assert!(matches!(db.remove(b""), Err(Error::KeyInvalid)));
@@ -435,7 +433,7 @@ mod tests {
 
     #[test]
     fn remove_should_persist_removal() {
-        let path = TempPath::new();
+        let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
         db.insert(b"a", b"1").unwrap();
         db.insert(b"b", b"2").unwrap();
@@ -450,7 +448,7 @@ mod tests {
 
     #[test]
     fn remove_should_leave_empty_database_when_all_keys_removed() {
-        let path = TempPath::new();
+        let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
         db.insert(b"a", b"1").unwrap();
         db.remove(b"a").unwrap();
@@ -478,7 +476,7 @@ mod tests {
     }
 
     fn vassourate_writes(db: &Kv, path: &Path) -> RawFd {
-        let fd = db.file.as_raw_fd();
+        let fd = db.pager.file().as_raw_fd();
         let read_only = File::open(path).unwrap();
 
         // SAFETY: dup and dup2 only touch descriptors this test owns.
@@ -492,7 +490,7 @@ mod tests {
     }
 
     fn unvassourate_writes(db: &Kv, saved_fd: RawFd) {
-        let fd = db.file.as_raw_fd();
+        let fd = db.pager.file().as_raw_fd();
 
         // SAFETY: saved_fd came from vassourate_writes and is closed only here.
         unsafe {
@@ -514,6 +512,6 @@ mod tests {
     }
 
     fn file_size(db: &Kv) -> u64 {
-        db.file.metadata().unwrap().len()
+        db.pager.file().metadata().unwrap().len()
     }
 }
