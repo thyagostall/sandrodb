@@ -4,8 +4,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
-use crate::btree::{self, BTree};
+use crate::btree::BTree;
 use crate::bytes::{get_u64, set_u64};
+use crate::error::{Error, Result};
 use crate::free_list::FreeList;
 use crate::node::PAGE_SIZE;
 use crate::pager::file::FilePager;
@@ -14,15 +15,6 @@ use crate::pager::recycle::RecyclePager;
 pub const MAGIC: &[u8; 8] = b"SandroDB";
 pub const FORMAT_VERSION: u64 = 2;
 pub const META_SIZE: usize = 64;
-
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum Error {
-    NotFound,
-    KeyInvalid,
-    ValInvalid,
-    Io,
-    BadFile,
-}
 
 pub struct Kv {
     file: File,
@@ -42,24 +34,8 @@ struct Meta {
     tail_seq: u64,
 }
 
-impl From<btree::Error> for Error {
-    fn from(error: btree::Error) -> Error {
-        match error {
-            btree::Error::NotFound => Error::NotFound,
-            btree::Error::KeyInvalid => Error::KeyInvalid,
-            btree::Error::ValInvalid => Error::ValInvalid,
-        }
-    }
-}
-
-impl From<io::Error> for Error {
-    fn from(_: io::Error) -> Error {
-        Error::Io
-    }
-}
-
 impl Kv {
-    pub fn open(path: impl AsRef<Path>) -> Result<Kv, Error> {
+    pub fn open(path: impl AsRef<Path>) -> Result<Kv> {
         let file = open_file_synced(path.as_ref())?;
         let file_size = file.metadata()?.len();
         let meta_on_disk = if file_size > 0 { Some(read_meta(&file, file_size)?) } else { None };
@@ -89,11 +65,11 @@ impl Kv {
         Ok(Kv { file, pager, free, tree, failed: false })
     }
 
-    pub fn get(&self, key: &[u8]) -> Result<&[u8], Error> {
-        Ok(self.tree.get(&self.pager, key)?)
+    pub fn get(&self, key: &[u8]) -> Result<&[u8]> {
+        self.tree.get(&self.pager, key)
     }
 
-    pub fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<(), Error> {
+    pub fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
         let before = self.current_meta();
 
         self.tree.insert(&mut RecyclePager::new(&mut self.pager, &mut self.free), key, val)?;
@@ -101,7 +77,7 @@ impl Kv {
         self.commit_or_revert(before)
     }
 
-    pub fn remove(&mut self, key: &[u8]) -> Result<(), Error> {
+    pub fn remove(&mut self, key: &[u8]) -> Result<()> {
         let before = self.current_meta();
 
         self.tree.remove(&mut RecyclePager::new(&mut self.pager, &mut self.free), key)?;
@@ -120,20 +96,20 @@ impl Kv {
         }
     }
 
-    fn commit_or_revert(&mut self, before: Meta) -> Result<(), Error> {
+    fn commit_or_revert(&mut self, before: Meta) -> Result<()> {
         if self.failed {
-            if write_meta(&self.file, before).is_err() {
+            if let Err(error) = write_meta(&self.file, before) {
                 self.revert(before);
-                return Err(Error::Io);
+                return Err(error.into());
             }
 
             self.failed = false;
         }
 
-        if self.commit().is_err() {
+        if let Err(error) = self.commit() {
             self.revert(before);
             self.failed = true;
-            return Err(Error::Io);
+            return Err(error.into());
         }
 
         self.free.set_max_seq();
@@ -170,7 +146,7 @@ fn open_file_synced(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn read_meta(file: &File, file_size: u64) -> Result<Meta, Error> {
+fn read_meta(file: &File, file_size: u64) -> Result<Meta> {
     let mut page = [0; META_SIZE];
     let bytes_read = file.read_at(&mut page, 0)?;
 
@@ -253,7 +229,7 @@ mod tests {
         let path = TempPath::new();
         let mut db = Kv::open(&path).unwrap();
 
-        assert_eq!(db.insert(b"", b"1"), Err(Error::KeyInvalid));
+        assert!(matches!(db.insert(b"", b"1"), Err(Error::KeyInvalid)));
     }
 
     #[test]
@@ -314,7 +290,7 @@ mod tests {
         db.insert(b"a", b"1").unwrap();
         let saved_fd = vassourate_writes(&db, &path);
 
-        assert_eq!(db.insert(b"a", b"2"), Err(Error::Io));
+        assert!(matches!(db.insert(b"a", b"2"), Err(Error::Io(_))));
 
         assert_kv_get(&db, "a", "1");
 
@@ -327,7 +303,7 @@ mod tests {
         let mut db = Kv::open(&path).unwrap();
         db.insert(b"a", b"1").unwrap();
         let saved_fd = vassourate_writes(&db, &path);
-        assert_eq!(db.insert(b"b", b"2"), Err(Error::Io));
+        assert!(matches!(db.insert(b"b", b"2"), Err(Error::Io(_))));
         unvassourate_writes(&db, saved_fd);
         db.insert(b"c", b"3").unwrap();
         drop(db);
@@ -335,7 +311,7 @@ mod tests {
         let db = Kv::open(&path).unwrap();
 
         assert_kv_get(&db, "a", "1");
-        assert_eq!(db.get(b"b"), Err(Error::NotFound));
+        assert!(matches!(db.get(b"b"), Err(Error::NotFound)));
         assert_kv_get(&db, "c", "3");
     }
 
@@ -345,7 +321,7 @@ mod tests {
         let mut db = Kv::open(&path).unwrap();
         db.insert(b"a", b"1").unwrap();
         let saved_fd = vassourate_writes(&db, &path);
-        assert_eq!(db.insert(b"a", b"2"), Err(Error::Io));
+        assert!(matches!(db.insert(b"a", b"2"), Err(Error::Io(_))));
         unvassourate_writes(&db, saved_fd);
 
         db.insert(b"a", b"2").unwrap();
@@ -362,7 +338,7 @@ mod tests {
         let before = db.free;
         let saved_fd = vassourate_writes(&db, &path);
 
-        assert_eq!(db.insert(b"key00000", b"new"), Err(Error::Io));
+        assert!(matches!(db.insert(b"key00000", b"new"), Err(Error::Io(_))));
 
         assert_eq!(db.free, before);
 
@@ -419,7 +395,7 @@ mod tests {
 
     #[test]
     fn open_should_fail_in_missing_directory() {
-        assert_eq!(Kv::open("/tmp/sandrodb-missing-dir/db").err(), Some(Error::Io));
+        assert!(matches!(Kv::open("/tmp/sandrodb-missing-dir/db"), Err(Error::Io(_))));
     }
 
     #[test]
@@ -428,7 +404,7 @@ mod tests {
 
         write_meta_page(&path, b"NotADB!!", 1, 2);
 
-        assert_eq!(Kv::open(&path).err(), Some(Error::BadFile));
+        assert!(matches!(Kv::open(&path), Err(Error::BadFile)));
     }
 
     #[test]
@@ -437,7 +413,7 @@ mod tests {
 
         write_meta_page(&path, MAGIC, 1, 100);
 
-        assert_eq!(Kv::open(&path).err(), Some(Error::BadFile));
+        assert!(matches!(Kv::open(&path), Err(Error::BadFile)));
     }
 
     #[test]
@@ -454,7 +430,7 @@ mod tests {
         let path = TempPath::new();
         let mut db = Kv::open(&path).unwrap();
 
-        assert_eq!(db.remove(b""), Err(Error::KeyInvalid));
+        assert!(matches!(db.remove(b""), Err(Error::KeyInvalid)));
     }
 
     #[test]
@@ -468,7 +444,7 @@ mod tests {
 
         let db = Kv::open(&path).unwrap();
 
-        assert_eq!(db.get(b"a"), Err(Error::NotFound));
+        assert!(matches!(db.get(b"a"), Err(Error::NotFound)));
         assert_kv_get(&db, "b", "2");
     }
 
@@ -498,7 +474,7 @@ mod tests {
     }
 
     fn assert_kv_get(db: &Kv, key: &str, val: &str) {
-        assert_eq!(db.get(key.as_bytes()), Ok(val.as_bytes()));
+        assert_eq!(db.get(key.as_bytes()).unwrap(), val.as_bytes());
     }
 
     fn vassourate_writes(db: &Kv, path: &Path) -> RawFd {

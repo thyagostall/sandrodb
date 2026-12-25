@@ -10,7 +10,7 @@ fn remove_should_reject_empty_key() {
     let mut memory = MemoryPager::new();
     let mut tree = BTree::create(&mut memory);
 
-    assert_eq!(tree.remove(&mut memory, b""), Err(Error::KeyInvalid));
+    assert!(matches!(tree.remove(&mut memory, b""), Err(Error::KeyInvalid)));
 
     assert_tree_empty(&tree, &memory);
 }
@@ -20,7 +20,7 @@ fn remove_should_reject_too_long_key() {
     let mut memory = MemoryPager::new();
     let mut tree = BTree::create(&mut memory);
 
-    assert_eq!(tree.remove(&mut memory, &[0; MAX_KEY_SIZE + 1]), Err(Error::KeyInvalid));
+    assert!(matches!(tree.remove(&mut memory, &[0; MAX_KEY_SIZE + 1]), Err(Error::KeyInvalid)));
 
     assert_tree_empty(&tree, &memory);
 }
@@ -31,7 +31,7 @@ fn remove_should_return_not_found_for_missing_key() {
     let mut tree = BTree::create(&mut memory);
     tree.insert(&mut memory, b"a", b"1").unwrap();
 
-    assert_eq!(tree.remove(&mut memory, b"z"), Err(Error::NotFound));
+    assert!(matches!(tree.remove(&mut memory, b"z"), Err(Error::NotFound)));
 
     assert_tree_matches(&tree, &memory, &[Entry::new(b"a", b"1")]);
 }
@@ -43,7 +43,7 @@ fn remove_should_return_not_found_for_key_between_keys_in_deep_tree() {
     let numbered = insert_numbered(&mut tree, &mut memory);
     assert!(tree_height(&tree, &memory) >= 2);
 
-    assert_eq!(tree.remove(&mut memory, b"key00500x"), Err(Error::NotFound));
+    assert!(matches!(tree.remove(&mut memory, b"key00500x"), Err(Error::NotFound)));
 
     assert_tree_matches(&tree, &memory, &numbered);
 }
@@ -55,7 +55,7 @@ fn remove_should_return_not_found_for_key_after_all_in_deep_tree() {
     let numbered = insert_numbered(&mut tree, &mut memory);
     assert!(tree_height(&tree, &memory) >= 2);
 
-    assert_eq!(tree.remove(&mut memory, b"zzz"), Err(Error::NotFound));
+    assert!(matches!(tree.remove(&mut memory, b"zzz"), Err(Error::NotFound)));
 
     assert_tree_matches(&tree, &memory, &numbered);
 }

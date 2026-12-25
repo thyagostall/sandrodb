@@ -1,12 +1,6 @@
+use crate::error::{Error, Result};
 use crate::node::{self, ChildRef, HEADER_SIZE, INTERNAL, LEAF, MAX_KEY_SIZE, MAX_VAL_SIZE, PAGE_SIZE};
 use crate::pager::Pager;
-
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum Error {
-    NotFound,
-    KeyInvalid,
-    ValInvalid,
-}
 
 pub struct BTree {
     pub root: u64,
@@ -28,7 +22,7 @@ impl BTree {
         BTree { root: pager.store(&leaf) }
     }
 
-    pub fn get<'p>(&self, pager: &'p impl Pager, key: &[u8]) -> Result<&'p [u8], Error> {
+    pub fn get<'p>(&self, pager: &'p impl Pager, key: &[u8]) -> Result<&'p [u8]> {
         if !key_is_valid(key) {
             return Err(Error::KeyInvalid);
         }
@@ -48,7 +42,7 @@ impl BTree {
         Ok(node::get_val(node, position.index))
     }
 
-    pub fn insert(&mut self, pager: &mut impl Pager, key: &[u8], val: &[u8]) -> Result<(), Error> {
+    pub fn insert(&mut self, pager: &mut impl Pager, key: &[u8], val: &[u8]) -> Result<()> {
         if !key_is_valid(key) {
             return Err(Error::KeyInvalid);
         }
@@ -65,7 +59,7 @@ impl BTree {
         Ok(())
     }
 
-    pub fn remove(&mut self, pager: &mut impl Pager, key: &[u8]) -> Result<(), Error> {
+    pub fn remove(&mut self, pager: &mut impl Pager, key: &[u8]) -> Result<()> {
         if !key_is_valid(key) {
             return Err(Error::KeyInvalid);
         }
@@ -277,7 +271,7 @@ mod tests {
         let mut memory = MemoryPager::new();
         let tree = BTree::create(&mut memory);
 
-        assert_eq!(tree.get(&memory, b""), Err(Error::KeyInvalid));
+        assert!(matches!(tree.get(&memory, b""), Err(Error::KeyInvalid)));
     }
 
     #[test]
@@ -285,7 +279,7 @@ mod tests {
         let mut memory = MemoryPager::new();
         let tree = BTree::create(&mut memory);
 
-        assert_eq!(tree.get(&memory, &[0; MAX_KEY_SIZE + 1]), Err(Error::KeyInvalid));
+        assert!(matches!(tree.get(&memory, &[0; MAX_KEY_SIZE + 1]), Err(Error::KeyInvalid)));
     }
 
     #[test]
@@ -294,7 +288,7 @@ mod tests {
         let mut tree = BTree::create(&mut memory);
         tree.insert(&mut memory, b"b", b"2").unwrap();
 
-        assert_eq!(tree.get(&memory, b"a"), Err(Error::NotFound));
+        assert!(matches!(tree.get(&memory, b"a"), Err(Error::NotFound)));
     }
 
     #[test]
@@ -303,7 +297,7 @@ mod tests {
         let mut tree = BTree::create(&mut memory);
         tree.insert(&mut memory, b"b", b"2").unwrap();
 
-        assert_eq!(tree.get(&memory, b"c"), Err(Error::NotFound));
+        assert!(matches!(tree.get(&memory, b"c"), Err(Error::NotFound)));
     }
 
     #[test]
@@ -311,7 +305,7 @@ mod tests {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory);
 
-        assert_eq!(tree.insert(&mut memory, b"", b"1"), Err(Error::KeyInvalid));
+        assert!(matches!(tree.insert(&mut memory, b"", b"1"), Err(Error::KeyInvalid)));
 
         assert_tree_empty(&tree, &memory);
     }
@@ -321,7 +315,7 @@ mod tests {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory);
 
-        assert_eq!(tree.insert(&mut memory, &[0; MAX_KEY_SIZE + 1], b"1"), Err(Error::KeyInvalid));
+        assert!(matches!(tree.insert(&mut memory, &[0; MAX_KEY_SIZE + 1], b"1"), Err(Error::KeyInvalid)));
 
         assert_tree_empty(&tree, &memory);
     }
@@ -331,7 +325,7 @@ mod tests {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory);
 
-        assert_eq!(tree.insert(&mut memory, b"a", &[0; MAX_VAL_SIZE + 1]), Err(Error::ValInvalid));
+        assert!(matches!(tree.insert(&mut memory, b"a", &[0; MAX_VAL_SIZE + 1]), Err(Error::ValInvalid)));
 
         assert_tree_empty(&tree, &memory);
     }
