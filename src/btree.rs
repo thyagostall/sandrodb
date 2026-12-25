@@ -25,7 +25,7 @@ impl BTree {
         node::set_key_count(&mut leaf, 1);
         node::set_entry(&mut leaf, 0, 0, &[], &[]);
 
-        BTree { root: pager.new(&leaf) }
+        BTree { root: pager.store(&leaf) }
     }
 
     pub fn get<'p>(&self, pager: &'p impl Pager, key: &[u8]) -> Result<&'p [u8], Error> {
@@ -65,7 +65,7 @@ impl BTree {
         Ok(())
     }
 
-    pub fn delete(&mut self, pager: &mut impl Pager, key: &[u8]) -> Result<(), Error> {
+    pub fn remove(&mut self, pager: &mut impl Pager, key: &[u8]) -> Result<(), Error> {
         if !key_is_valid(key) {
             return Err(Error::KeyInvalid);
         }
@@ -73,7 +73,7 @@ impl BTree {
         let mut new = vec![0; 2 * PAGE_SIZE];
         let root = pager.get(self.root).to_vec();
 
-        if !delete_from(pager, &mut new, &root, key) {
+        if !remove_from(pager, &mut new, &root, key) {
             return Err(Error::NotFound);
         }
 
@@ -149,7 +149,7 @@ fn store_split(pager: &mut impl Pager, old_id: u64, node: &[u8]) -> Vec<ChildRef
 
     pager.free(old_id);
 
-    pieces.iter().map(|piece| ChildRef { id: pager.new(piece), key: node::get_key(piece, 0).to_vec() }).collect()
+    pieces.iter().map(|piece| ChildRef { id: pager.store(piece), key: node::get_key(piece, 0).to_vec() }).collect()
 }
 
 fn store_root(pager: &mut impl Pager, children: &[ChildRef]) -> u64 {
@@ -162,10 +162,10 @@ fn store_root(pager: &mut impl Pager, children: &[ChildRef]) -> u64 {
         node::set_entry(&mut root, k as u16, child.id, &child.key, &[]);
     }
 
-    pager.new(&root)
+    pager.store(&root)
 }
 
-fn delete_from(pager: &mut impl Pager, new: &mut [u8], node: &[u8], key: &[u8]) -> bool {
+fn remove_from(pager: &mut impl Pager, new: &mut [u8], node: &[u8], key: &[u8]) -> bool {
     if node::get_type(node) == LEAF {
         let position = node::find_position(node, key);
 
@@ -173,7 +173,7 @@ fn delete_from(pager: &mut impl Pager, new: &mut [u8], node: &[u8], key: &[u8]) 
             return false;
         }
 
-        node::leaf_delete(new, node, position.index);
+        node::leaf_remove(new, node, position.index);
         return true;
     }
 
@@ -183,7 +183,7 @@ fn delete_from(pager: &mut impl Pager, new: &mut [u8], node: &[u8], key: &[u8]) 
     let mut child = vec![0; 2 * PAGE_SIZE];
     let old_child = pager.get(child_id).to_vec();
 
-    if !delete_from(pager, &mut child, &old_child, key) {
+    if !remove_from(pager, &mut child, &old_child, key) {
         return false;
     }
 
@@ -245,7 +245,7 @@ fn store_merged(pager: &mut impl Pager, new: &mut [u8], node: &[u8], index: u16,
     pager.free(node::get_ptr(node, index));
     pager.free(node::get_ptr(node, index + 1));
 
-    let child = ChildRef { id: pager.new(&merged), key: node::get_key(&merged, 0).to_vec() };
+    let child = ChildRef { id: pager.store(&merged), key: node::get_key(&merged, 0).to_vec() };
     node::replace_children(new, node, index, 2, &[child]);
 }
 
@@ -486,4 +486,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod delete_tests;
+mod remove_tests;

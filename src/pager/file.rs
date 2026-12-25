@@ -127,7 +127,7 @@ impl Pager for FilePager {
         panic!("page is not mapped");
     }
 
-    fn new(&mut self, page: &[u8]) -> u64 {
+    fn store(&mut self, page: &[u8]) -> u64 {
         assert_fits_in_page(page);
 
         let id = self.flushed + self.appended;
@@ -137,7 +137,7 @@ impl Pager for FilePager {
         id
     }
 
-    fn set(&mut self, id: u64) -> &mut [u8] {
+    fn get_mut(&mut self, id: u64) -> &mut [u8] {
         assert_valid_id(id);
 
         let index = match self.find_pending(id) {
@@ -216,7 +216,7 @@ mod tests {
         let file = open_temp_file();
         let mut pager = FilePager::open(file.as_raw_fd(), 1).unwrap();
 
-        let id = pager.new(&make_page(0xAA));
+        let id = pager.store(&make_page(0xAA));
 
         assert_eq!(pager.get(id)[PAGE_SIZE - 1], 0xAA);
     }
@@ -228,7 +228,7 @@ mod tests {
         write_page_marker(&file, 1, 0xAA);
         let mut pager = FilePager::open(file.as_raw_fd(), 2).unwrap();
 
-        pager.set(1)[PAGE_SIZE - 1] = 0xBB;
+        pager.get_mut(1)[PAGE_SIZE - 1] = 0xBB;
 
         assert_eq!(pager.get(1)[PAGE_SIZE - 1], 0xBB);
     }
@@ -237,7 +237,7 @@ mod tests {
     fn get_should_read_written_pages_through_mapping() {
         let file = open_temp_file();
         let mut pager = FilePager::open(file.as_raw_fd(), 1).unwrap();
-        let id = pager.new(&make_page(0xAA));
+        let id = pager.store(&make_page(0xAA));
 
         pager.write().unwrap();
 
@@ -248,7 +248,7 @@ mod tests {
     fn get_should_read_written_pages_after_reopen() {
         let file = open_temp_file();
         let mut pager = FilePager::open(file.as_raw_fd(), 1).unwrap();
-        let id = pager.new(&make_page(0xAA));
+        let id = pager.store(&make_page(0xAA));
         pager.write().unwrap();
         drop(pager);
 
@@ -272,60 +272,60 @@ mod tests {
     }
 
     #[test]
+    fn get_mut_should_leave_file_unchanged_until_write() {
+        let file = open_temp_file();
+
+        write_page_marker(&file, 1, 0xAA);
+        let mut pager = FilePager::open(file.as_raw_fd(), 2).unwrap();
+
+        pager.get_mut(1)[PAGE_SIZE - 1] = 0xBB;
+
+        assert_eq!(marker_on_disk(&file, 1), 0xAA);
+    }
+
+    #[test]
+    fn get_mut_should_reuse_pending_copy() {
+        let file = open_temp_file();
+
+        write_page_marker(&file, 1, 0xAA);
+        let mut pager = FilePager::open(file.as_raw_fd(), 2).unwrap();
+
+        let first = pager.get_mut(1).as_ptr();
+        let second = pager.get_mut(1).as_ptr();
+
+        assert_eq!(first, second);
+    }
+
+    #[test]
     fn open_should_fail_on_bad_file() {
         assert!(FilePager::open(-1, 1).is_err());
     }
 
     #[test]
-    fn new_should_give_ids_after_flushed() {
+    fn store_should_give_ids_after_flushed() {
         let file = open_temp_file();
 
         write_page_marker(&file, 1, 0xAA);
         let mut pager = FilePager::open(file.as_raw_fd(), 2).unwrap();
         let page = make_page(0xBB);
 
-        let first = pager.new(&page);
-        let second = pager.new(&page);
+        let first = pager.store(&page);
+        let second = pager.store(&page);
 
         assert_eq!(first, 2);
         assert_eq!(second, 3);
     }
 
     #[test]
-    fn new_should_copy_page() {
+    fn store_should_copy_page() {
         let file = open_temp_file();
         let mut pager = FilePager::open(file.as_raw_fd(), 1).unwrap();
         let mut page = make_page(0xAA);
 
-        let id = pager.new(&page);
+        let id = pager.store(&page);
         page[PAGE_SIZE - 1] = 0xBB;
 
         assert_eq!(pager.get(id)[PAGE_SIZE - 1], 0xAA);
-    }
-
-    #[test]
-    fn set_should_leave_file_unchanged_until_write() {
-        let file = open_temp_file();
-
-        write_page_marker(&file, 1, 0xAA);
-        let mut pager = FilePager::open(file.as_raw_fd(), 2).unwrap();
-
-        pager.set(1)[PAGE_SIZE - 1] = 0xBB;
-
-        assert_eq!(marker_on_disk(&file, 1), 0xAA);
-    }
-
-    #[test]
-    fn set_should_reuse_pending_copy() {
-        let file = open_temp_file();
-
-        write_page_marker(&file, 1, 0xAA);
-        let mut pager = FilePager::open(file.as_raw_fd(), 2).unwrap();
-
-        let first = pager.set(1).as_ptr();
-        let second = pager.set(1).as_ptr();
-
-        assert_eq!(first, second);
     }
 
     #[test]
@@ -345,7 +345,7 @@ mod tests {
     fn write_should_fail_on_read_only_file() {
         let file = open_read_only_temp_file();
         let mut pager = FilePager::open(file.as_raw_fd(), 1).unwrap();
-        pager.new(&make_page(0xAA));
+        pager.store(&make_page(0xAA));
 
         assert!(pager.write().is_err());
     }
@@ -354,7 +354,7 @@ mod tests {
     fn write_should_keep_pending_pages_on_failure() {
         let file = open_read_only_temp_file();
         let mut pager = FilePager::open(file.as_raw_fd(), 1).unwrap();
-        pager.new(&make_page(0xAA));
+        pager.store(&make_page(0xAA));
 
         let _ = pager.write();
 
@@ -366,8 +366,8 @@ mod tests {
     fn write_should_append_new_pages_to_file() {
         let file = open_temp_file();
         let mut pager = FilePager::open(file.as_raw_fd(), 1).unwrap();
-        pager.new(&make_page(0xAA));
-        pager.new(&make_page(0xBB));
+        pager.store(&make_page(0xAA));
+        pager.store(&make_page(0xBB));
 
         pager.write().unwrap();
 
@@ -380,8 +380,8 @@ mod tests {
         let file = open_temp_file();
         let mut pager = FilePager::open(file.as_raw_fd(), 1).unwrap();
         let page = make_page(0xAA);
-        pager.new(&page);
-        pager.new(&page);
+        pager.store(&page);
+        pager.store(&page);
 
         pager.write().unwrap();
 
@@ -395,7 +395,7 @@ mod tests {
 
         write_page_marker(&file, 1, 0xAA);
         let mut pager = FilePager::open(file.as_raw_fd(), 2).unwrap();
-        pager.set(1)[PAGE_SIZE - 1] = 0xBB;
+        pager.get_mut(1)[PAGE_SIZE - 1] = 0xBB;
 
         pager.write().unwrap();
 
@@ -408,7 +408,7 @@ mod tests {
 
         write_page_marker(&file, 1, 0xAA);
         let mut pager = FilePager::open(file.as_raw_fd(), 2).unwrap();
-        pager.set(1)[PAGE_SIZE - 1] = 0xBB;
+        pager.get_mut(1)[PAGE_SIZE - 1] = 0xBB;
 
         pager.write().unwrap();
 
@@ -423,10 +423,10 @@ mod tests {
         let page = make_page(0xAA);
 
         for _ in 0..count {
-            pager.new(&page);
+            pager.store(&page);
         }
 
-        let last = pager.new(&make_page(0xBB));
+        let last = pager.store(&make_page(0xBB));
 
         pager.write().unwrap();
 

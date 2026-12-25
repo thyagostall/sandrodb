@@ -114,7 +114,7 @@ pub fn leaf_update(new: &mut [u8], old: &[u8], i: u16, key: &[u8], val: &[u8]) {
     copy_entries(new, i + 1, old, i + 1, old_count - i - 1);
 }
 
-pub fn leaf_delete(new: &mut [u8], old: &[u8], i: u16) {
+pub fn leaf_remove(new: &mut [u8], old: &[u8], i: u16) {
     let old_count = get_key_count(old);
     assert!(i < old_count);
 
@@ -427,45 +427,6 @@ mod tests {
     }
 
     #[test]
-    fn leaf_delete_should_delete_first_entry() {
-        let old = build_old_node();
-        let mut new = vec![0; PAGE_SIZE];
-
-        leaf_delete(&mut new, &old, 0);
-
-        assert_eq!(get_type(&new), LEAF);
-        assert_eq!(get_key_count(&new), 2);
-        assert_entry(&new, 0, "b", "22");
-        assert_entry(&new, 1, "c", "333");
-    }
-
-    #[test]
-    fn leaf_delete_should_delete_middle_entry() {
-        let old = build_old_node();
-        let mut new = vec![0; PAGE_SIZE];
-
-        leaf_delete(&mut new, &old, 1);
-
-        assert_eq!(get_type(&new), LEAF);
-        assert_eq!(get_key_count(&new), 2);
-        assert_entry(&new, 0, "a", "1");
-        assert_entry(&new, 1, "c", "333");
-    }
-
-    #[test]
-    fn leaf_delete_should_delete_last_entry() {
-        let old = build_old_node();
-        let mut new = vec![0; PAGE_SIZE];
-
-        leaf_delete(&mut new, &old, 2);
-
-        assert_eq!(get_type(&new), LEAF);
-        assert_eq!(get_key_count(&new), 2);
-        assert_entry(&new, 0, "a", "1");
-        assert_entry(&new, 1, "b", "22");
-    }
-
-    #[test]
     fn leaf_insert_should_insert_at_start() {
         let old = build_old_node();
         let mut new = vec![0; 2 * PAGE_SIZE];
@@ -506,6 +467,45 @@ mod tests {
         assert_entry(&new, 1, "b", "22");
         assert_entry(&new, 2, "c", "333");
         assert_entry(&new, 3, "d", "new");
+    }
+
+    #[test]
+    fn leaf_remove_should_remove_first_entry() {
+        let old = build_old_node();
+        let mut new = vec![0; PAGE_SIZE];
+
+        leaf_remove(&mut new, &old, 0);
+
+        assert_eq!(get_type(&new), LEAF);
+        assert_eq!(get_key_count(&new), 2);
+        assert_entry(&new, 0, "b", "22");
+        assert_entry(&new, 1, "c", "333");
+    }
+
+    #[test]
+    fn leaf_remove_should_remove_middle_entry() {
+        let old = build_old_node();
+        let mut new = vec![0; PAGE_SIZE];
+
+        leaf_remove(&mut new, &old, 1);
+
+        assert_eq!(get_type(&new), LEAF);
+        assert_eq!(get_key_count(&new), 2);
+        assert_entry(&new, 0, "a", "1");
+        assert_entry(&new, 1, "c", "333");
+    }
+
+    #[test]
+    fn leaf_remove_should_remove_last_entry() {
+        let old = build_old_node();
+        let mut new = vec![0; PAGE_SIZE];
+
+        leaf_remove(&mut new, &old, 2);
+
+        assert_eq!(get_type(&new), LEAF);
+        assert_eq!(get_key_count(&new), 2);
+        assert_entry(&new, 0, "a", "1");
+        assert_entry(&new, 1, "b", "22");
     }
 
     #[test]

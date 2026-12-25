@@ -4,11 +4,10 @@ pub mod file;
 pub mod memory;
 pub mod recycle;
 
-#[allow(clippy::new_ret_no_self, clippy::wrong_self_convention)]
 pub trait Pager {
     fn get(&self, id: u64) -> &[u8];
-    fn new(&mut self, page: &[u8]) -> u64;
-    fn set(&mut self, id: u64) -> &mut [u8];
+    fn store(&mut self, page: &[u8]) -> u64;
+    fn get_mut(&mut self, id: u64) -> &mut [u8];
     fn free(&mut self, id: u64);
 }
 

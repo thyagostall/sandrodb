@@ -18,20 +18,20 @@ impl<P: Pager> Pager for RecyclePager<'_, P> {
         self.inner.get(id)
     }
 
-    fn new(&mut self, page: &[u8]) -> u64 {
+    fn store(&mut self, page: &[u8]) -> u64 {
         assert_fits_in_page(page);
 
         match self.free.pop(self.inner) {
             Some(id) => {
-                self.inner.set(id).copy_from_slice(&page[..PAGE_SIZE]);
+                self.inner.get_mut(id).copy_from_slice(&page[..PAGE_SIZE]);
                 id
             }
-            None => self.inner.new(page),
+            None => self.inner.store(page),
         }
     }
 
-    fn set(&mut self, id: u64) -> &mut [u8] {
-        self.inner.set(id)
+    fn get_mut(&mut self, id: u64) -> &mut [u8] {
+        self.inner.get_mut(id)
     }
 
     fn free(&mut self, id: u64) {
@@ -50,7 +50,7 @@ mod tests {
         let mut memory = MemoryPager::new();
         let mut list = FreeList::create(&mut memory);
         let mut recycle = RecyclePager::new(&mut memory, &mut list);
-        let id = recycle.new(&make_page(0xAA));
+        let id = recycle.store(&make_page(0xAA));
 
         recycle.free(id);
 
@@ -59,28 +59,28 @@ mod tests {
     }
 
     #[test]
-    fn new_should_append_when_list_is_empty() {
+    fn store_should_append_when_list_is_empty() {
         let mut memory = MemoryPager::new();
         let mut list = FreeList::create(&mut memory);
         let head_page = list.head_page;
         let mut recycle = RecyclePager::new(&mut memory, &mut list);
 
-        let id = recycle.new(&make_page(0xAA));
+        let id = recycle.store(&make_page(0xAA));
 
         assert_eq!(id, head_page + 1);
         assert_eq!(recycle.get(id)[PAGE_SIZE - 1], 0xAA);
     }
 
     #[test]
-    fn new_should_reuse_free_page() {
+    fn store_should_reuse_free_page() {
         let mut memory = MemoryPager::new();
         let mut list = FreeList::create(&mut memory);
         let mut recycle = RecyclePager::new(&mut memory, &mut list);
-        let old = recycle.new(&make_page(0xAA));
+        let old = recycle.store(&make_page(0xAA));
         recycle.free(old);
         recycle.free.set_max_seq();
 
-        let reused = recycle.new(&make_page(0xBB));
+        let reused = recycle.store(&make_page(0xBB));
 
         assert_eq!(reused, old);
         assert_eq!(recycle.get(reused)[PAGE_SIZE - 1], 0xBB);

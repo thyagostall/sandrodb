@@ -39,7 +39,7 @@ impl FreeList {
     }
 
     pub fn push(&mut self, pager: &mut impl Pager, id: u64) {
-        set_item(pager.set(self.tail_page), seq_to_slot(self.tail_seq), id);
+        set_item(pager.get_mut(self.tail_page), seq_to_slot(self.tail_seq), id);
         self.tail_seq += 1;
 
         if seq_to_slot(self.tail_seq) != 0 {
@@ -52,11 +52,11 @@ impl FreeList {
             None => new_list_page(pager),
         };
 
-        set_next(pager.set(self.tail_page), next);
+        set_next(pager.get_mut(self.tail_page), next);
         self.tail_page = next;
 
         if let Some(old_head) = popped.and_then(|popped| popped.old_head) {
-            set_item(pager.set(self.tail_page), 0, old_head);
+            set_item(pager.get_mut(self.tail_page), 0, old_head);
             self.tail_seq += 1;
         }
     }
@@ -86,7 +86,7 @@ impl FreeList {
 }
 
 fn new_list_page(pager: &mut impl Pager) -> u64 {
-    pager.new(&[0; PAGE_SIZE])
+    pager.store(&[0; PAGE_SIZE])
 }
 
 fn seq_to_slot(seq: u64) -> usize {
@@ -241,7 +241,7 @@ mod tests {
     }
 
     fn fill_and_drain_first_page(list: &mut FreeList, memory: &mut MemoryPager) -> u64 {
-        let free_page = memory.new(&[0; PAGE_SIZE]);
+        let free_page = memory.store(&[0; PAGE_SIZE]);
 
         push_items(list, memory, CAPACITY - 1);
         list.push(memory, free_page);
