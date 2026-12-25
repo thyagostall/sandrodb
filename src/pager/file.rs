@@ -4,7 +4,7 @@ use std::os::unix::fs::FileExt;
 
 use memmap2::{Mmap, MmapOptions};
 
-use super::{PageId, Pager};
+use super::{PageId, Pager, byte_size};
 use crate::error::{Error, Result};
 use crate::node::{PAGE_SIZE, Page};
 
@@ -35,7 +35,7 @@ impl FilePager {
         let mut pager =
             FilePager { file, chunks: Vec::new(), chunks_byte_size: 0, flushed, appended: 0, pending: Vec::new() };
 
-        pager.extend_mapping(flushed * PAGE_SIZE as u64)?;
+        pager.extend_mapping(byte_size(flushed))?;
         Ok(pager)
     }
 
@@ -48,7 +48,7 @@ impl FilePager {
     }
 
     pub fn write(&mut self) -> io::Result<()> {
-        self.extend_mapping((self.flushed + self.appended) * PAGE_SIZE as u64)?;
+        self.extend_mapping(byte_size(self.flushed + self.appended))?;
 
         for pending in &self.pending {
             self.file.write_all_at(pending.page.as_slice(), pending.id.offset())?;
@@ -100,24 +100,23 @@ impl Pager for FilePager {
             return Ok(&self.pending[index].page);
         }
 
-        let id = id.raw();
-
-        if id >= self.flushed {
+        if id.raw() >= self.flushed {
             return Err(Error::Corrupt);
         }
 
-        let mut start = 0;
+        let offset = id.offset();
+        let mut chunk_start = 0;
 
         for chunk in &self.chunks {
-            let end = start + chunk.len() as u64 / PAGE_SIZE as u64;
+            let chunk_end = chunk_start + chunk.len() as u64;
 
-            if id < end {
-                let offset = ((id - start) * PAGE_SIZE as u64) as usize;
+            if offset < chunk_end {
+                let start = (offset - chunk_start) as usize;
 
-                return Ok(chunk[offset..offset + PAGE_SIZE].try_into().unwrap());
+                return Ok(chunk[start..start + PAGE_SIZE].try_into().unwrap());
             }
 
-            start = end;
+            chunk_start = chunk_end;
         }
 
         unreachable!("every flushed page is mapped");

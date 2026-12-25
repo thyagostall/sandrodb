@@ -30,6 +30,18 @@ pub enum NodeType {
     Leaf = 2,
 }
 
+impl TryFrom<u16> for NodeType {
+    type Error = Error;
+
+    fn try_from(raw: u16) -> Result<NodeType> {
+        match raw {
+            1 => Ok(NodeType::Internal),
+            2 => Ok(NodeType::Leaf),
+            _ => Err(Error::Corrupt),
+        }
+    }
+}
+
 pub struct Node<B> {
     data: B,
 }
@@ -41,11 +53,7 @@ pub struct ChildRef<'a> {
 
 impl<B: AsRef<[u8]>> Node<B> {
     pub fn node_type(&self) -> NodeType {
-        match self.read_u16(TYPE_POS) {
-            1 => NodeType::Internal,
-            2 => NodeType::Leaf,
-            other => unreachable!("node type {other} is rejected when the node is read"),
-        }
+        NodeType::try_from(self.read_u16(TYPE_POS)).expect("node type is checked when the node is read")
     }
 
     pub fn key_count(&self) -> usize {
@@ -183,12 +191,10 @@ impl<B: AsRef<[u8]>> Node<B> {
             return false;
         }
 
-        let node_type = self.read_u16(TYPE_POS);
-        let is_internal = node_type == NodeType::Internal as u16;
-
-        if !is_internal && node_type != NodeType::Leaf as u16 {
+        let Ok(node_type) = NodeType::try_from(self.read_u16(TYPE_POS)) else {
             return false;
-        }
+        };
+        let is_internal = node_type == NodeType::Internal;
 
         let count = self.key_count();
         let kvs_start = HEADER_SIZE + (POINTER_SIZE + OFFSET_SIZE) * count;

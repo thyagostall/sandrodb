@@ -6,10 +6,9 @@ use std::path::Path;
 use crate::btree::BTree;
 use crate::error::{Error, Result};
 use crate::free_list::FreeList;
-use crate::node::PAGE_SIZE;
-use crate::pager::PageId;
 use crate::pager::file::FilePager;
 use crate::pager::recycle::RecyclePager;
+use crate::pager::{PageId, byte_size};
 
 pub const MAGIC: &[u8; 8] = b"SandroDB";
 pub const FORMAT_VERSION: u64 = 2;
@@ -146,7 +145,7 @@ impl Meta {
         let [magic, version, root, flushed, free_list @ ..] = fields;
 
         let header_valid = magic == u64::from_le_bytes(*MAGIC) && version == FORMAT_VERSION;
-        let fits_in_file = flushed <= file_size / PAGE_SIZE as u64;
+        let fits_in_file = byte_size(flushed) <= file_size;
 
         if !header_valid || !fits_in_file {
             return Err(Error::BadFile);
@@ -185,6 +184,7 @@ mod tests {
     use std::os::fd::{AsRawFd, RawFd};
 
     use super::*;
+    use crate::node::PAGE_SIZE;
     use crate::test_helpers::{assert_tree_empty, temp_path};
 
     const MANY: usize = 2000;

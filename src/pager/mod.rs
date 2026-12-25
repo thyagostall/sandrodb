@@ -28,8 +28,12 @@ impl PageId {
     }
 
     pub fn offset(self) -> u64 {
-        self.0 * PAGE_SIZE as u64
+        byte_size(self.0)
     }
+}
+
+pub fn byte_size(page_count: u64) -> u64 {
+    page_count * PAGE_SIZE as u64
 }
 
 pub trait Pager {
