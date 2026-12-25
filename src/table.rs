@@ -154,32 +154,25 @@ impl TableDef {
         key
     }
 
-    pub fn encode_values(&self, values: &[Value]) -> Vec<u8> {
-        let mut encoded = Vec::new();
+    pub fn decode_key(&self, key: &[u8]) -> Result<Vec<Value>> {
+        let (prefix_bytes, encoded) = key.split_first_chunk::<4>().ok_or(Error::Corrupt)?;
 
-        for value in values {
-            write_value(&mut encoded, value);
-        }
-
-        encoded
-    }
-
-    pub fn decode_values(&self, mut encoded: &[u8]) -> Result<Vec<Value>> {
-        let value_columns = self.value_columns();
-        let mut values = Vec::with_capacity(value_columns.len());
-
-        for column in value_columns {
-            let (value, rest) = read_value(encoded, column.value_type)?;
-
-            values.push(value);
-            encoded = rest;
-        }
-
-        if !encoded.is_empty() {
+        if u32::from_be_bytes(*prefix_bytes) != self.prefix {
             return Err(Error::Corrupt);
         }
 
-        Ok(values)
+        read_values(encoded, self.primary_key_columns())
+    }
+
+    pub fn encode_values(&self, values: &[Value]) -> Vec<u8> {
+        let mut encoded = Vec::new();
+
+        write_values(&mut encoded, values);
+        encoded
+    }
+
+    pub fn decode_values(&self, encoded: &[u8]) -> Result<Vec<Value>> {
+        read_values(encoded, self.value_columns())
     }
 
     fn primary_key_columns(&self) -> &[Column] {
@@ -234,36 +227,90 @@ fn find_duplicate_column<'a>(column_names: impl Iterator<Item = &'a String>) -> 
     None
 }
 
+fn write_values(encoded: &mut Vec<u8>, values: &[Value]) {
+    for value in values {
+        write_value(encoded, value);
+    }
+}
+
+fn read_values(mut encoded: &[u8], columns: &[Column]) -> Result<Vec<Value>> {
+    let mut values = Vec::with_capacity(columns.len());
+
+    for column in columns {
+        let (value, rest) = read_value(encoded, column.value_type)?;
+
+        values.push(value);
+        encoded = rest;
+    }
+
+    if !encoded.is_empty() {
+        return Err(Error::Corrupt);
+    }
+
+    Ok(values)
+}
+
+const BYTES_END: u8 = 0x00;
+const BYTES_ESCAPE: u8 = 0x01;
+const ESCAPED_END: [u8; 2] = [BYTES_ESCAPE, 0x01];
+const ESCAPED_ESCAPE: [u8; 2] = [BYTES_ESCAPE, 0x02];
+const INT64_SIGN_BIT: u64 = 1 << 63;
+
 fn write_value(encoded: &mut Vec<u8>, value: &Value) {
     match value {
         Value::Bytes(bytes) => {
-            let len = u16::try_from(bytes.len()).expect("bytes value is shorter than 64 KiB");
+            for &byte in bytes {
+                match byte {
+                    BYTES_END => encoded.extend_from_slice(&ESCAPED_END),
+                    BYTES_ESCAPE => encoded.extend_from_slice(&ESCAPED_ESCAPE),
+                    _ => encoded.push(byte),
+                }
+            }
 
-            encoded.extend_from_slice(&len.to_le_bytes());
-            encoded.extend_from_slice(bytes);
+            encoded.push(BYTES_END);
         }
-        Value::Int64(int64) => encoded.extend_from_slice(&int64.to_le_bytes()),
+        Value::Int64(int64) => {
+            let flipped = int64.cast_unsigned() ^ INT64_SIGN_BIT;
+
+            encoded.extend_from_slice(&flipped.to_be_bytes());
+        }
     }
 }
 
 fn read_value(encoded: &[u8], value_type: ValueType) -> Result<(Value, &[u8])> {
     match value_type {
         ValueType::Bytes => {
-            let (len_bytes, rest) = encoded.split_first_chunk::<2>().ok_or(Error::Corrupt)?;
-            let len = usize::from(u16::from_le_bytes(*len_bytes));
+            let mut bytes = Vec::new();
+            let mut rest = encoded;
 
-            if rest.len() < len {
-                return Err(Error::Corrupt);
+            loop {
+                let (&byte, after_byte) = rest.split_first().ok_or(Error::Corrupt)?;
+
+                match byte {
+                    BYTES_END => return Ok((Value::Bytes(bytes), after_byte)),
+                    BYTES_ESCAPE => {
+                        let escape = rest.first_chunk::<2>().ok_or(Error::Corrupt)?;
+
+                        match *escape {
+                            ESCAPED_END => bytes.push(BYTES_END),
+                            ESCAPED_ESCAPE => bytes.push(BYTES_ESCAPE),
+                            _ => return Err(Error::Corrupt),
+                        }
+
+                        rest = &rest[2..];
+                    }
+                    _ => {
+                        bytes.push(byte);
+                        rest = after_byte;
+                    }
+                }
             }
-
-            let (bytes, rest) = rest.split_at(len);
-
-            Ok((Value::Bytes(bytes.to_vec()), rest))
         }
         ValueType::Int64 => {
             let (int64_bytes, rest) = encoded.split_first_chunk::<8>().ok_or(Error::Corrupt)?;
+            let flipped = u64::from_be_bytes(*int64_bytes) ^ INT64_SIGN_BIT;
 
-            Ok((Value::Int64(i64::from_le_bytes(*int64_bytes)), rest))
+            Ok((Value::Int64(flipped.cast_signed()), rest))
         }
     }
 }
@@ -271,6 +318,37 @@ fn read_value(encoded: &[u8], value_type: ValueType) -> Result<(Value, &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_key_should_reject_other_prefix() {
+        let table = build_table();
+        let mut key = table.encode_key(&[build_bytes("a"), build_int64(1)]);
+        key[0] = 0xff;
+
+        assert!(matches!(table.decode_key(&key), Err(Error::Corrupt)));
+    }
+
+    #[test]
+    fn decode_key_should_reject_truncated_prefix() {
+        let table = build_table();
+
+        assert!(matches!(
+            table.decode_key(&[0x01, 0x02]),
+            Err(Error::Corrupt)
+        ));
+    }
+
+    #[test]
+    fn decode_key_should_read_primary_key_values() {
+        let table = build_table();
+        let primary_key_values = vec![build_bytes("a"), build_int64(1)];
+
+        let decoded = table
+            .decode_key(&table.encode_key(&primary_key_values))
+            .unwrap();
+
+        assert_eq!(decoded, primary_key_values);
+    }
 
     #[test]
     fn decode_row_should_return_record_in_schema_order() {
@@ -297,10 +375,29 @@ mod tests {
     }
 
     #[test]
-    fn decode_values_should_reject_truncated_bytes() {
+    fn decode_values_should_reject_bytes_without_end() {
         let table = build_table();
         let mut encoded = table.encode_values(&[build_bytes("hello"), build_int64(1)]);
         encoded.truncate(4);
+
+        assert!(matches!(table.decode_values(&encoded), Err(Error::Corrupt)));
+    }
+
+    #[test]
+    fn decode_values_should_reject_truncated_escape() {
+        let table = build_table();
+
+        assert!(matches!(
+            table.decode_values(&[BYTES_ESCAPE]),
+            Err(Error::Corrupt)
+        ));
+    }
+
+    #[test]
+    fn decode_values_should_reject_unknown_escape() {
+        let table = build_table();
+        let mut encoded = vec![BYTES_ESCAPE, 0x03, BYTES_END];
+        encoded.extend(table.encode_values(&[build_int64(1)]));
 
         assert!(matches!(table.decode_values(&encoded), Err(Error::Corrupt)));
     }
@@ -344,6 +441,36 @@ mod tests {
     }
 
     #[test]
+    fn decode_values_should_read_escaped_bytes() {
+        let table = build_table();
+        let values = vec![Value::Bytes(vec![0x00, 0x01, 0x02]), build_int64(0)];
+
+        let decoded = table.decode_values(&table.encode_values(&values)).unwrap();
+
+        assert_eq!(decoded, values);
+    }
+
+    #[test]
+    fn decode_values_should_read_min_int64() {
+        let table = build_table();
+        let values = vec![build_bytes("x"), build_int64(i64::MIN)];
+
+        let decoded = table.decode_values(&table.encode_values(&values)).unwrap();
+
+        assert_eq!(decoded, values);
+    }
+
+    #[test]
+    fn decode_values_should_read_max_int64() {
+        let table = build_table();
+        let values = vec![build_bytes("x"), build_int64(i64::MAX)];
+
+        let decoded = table.decode_values(&table.encode_values(&values)).unwrap();
+
+        assert_eq!(decoded, values);
+    }
+
+    #[test]
     fn encode_key_should_start_with_big_endian_prefix() {
         let table = build_table();
 
@@ -358,9 +485,53 @@ mod tests {
 
         let key = table.encode_key(&[build_bytes("ab"), build_int64(1)]);
 
-        assert_eq!(key[4..6], 2u16.to_le_bytes());
-        assert_eq!(&key[6..8], b"ab");
-        assert_eq!(key[8..], 1i64.to_le_bytes());
+        assert_eq!(key[4..], [b'a', b'b', 0x00, 0x80, 0, 0, 0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn encode_key_should_order_int64_by_value() {
+        let table = build_table();
+        let int64_values = [i64::MIN, -256, -1, 0, 1, 256, i64::MAX];
+
+        let keys: Vec<Vec<u8>> = int64_values
+            .iter()
+            .map(|&int64| table.encode_key(&[build_bytes("a"), build_int64(int64)]))
+            .collect();
+
+        assert!(keys.is_sorted());
+    }
+
+    #[test]
+    fn encode_key_should_order_shorter_bytes_first() {
+        let table = build_table();
+
+        let shorter = table.encode_key(&[build_bytes("a"), build_int64(9)]);
+        let longer = table.encode_key(&[build_bytes("ab"), build_int64(1)]);
+
+        assert!(shorter < longer);
+    }
+
+    #[test]
+    fn encode_key_should_order_bytes_by_content_before_length() {
+        let table = build_table();
+
+        let shorter = table.encode_key(&[build_bytes("b"), build_int64(1)]);
+        let longer = table.encode_key(&[build_bytes("aa"), build_int64(1)]);
+
+        assert!(longer < shorter);
+    }
+
+    #[test]
+    fn encode_key_should_order_escaped_bytes_by_value() {
+        let table = build_table();
+        let bytes_values = [vec![0x00], vec![0x00, 0x00], vec![0x01], vec![0x02]];
+
+        let keys: Vec<Vec<u8>> = bytes_values
+            .iter()
+            .map(|bytes| table.encode_key(&[Value::Bytes(bytes.clone()), build_int64(1)]))
+            .collect();
+
+        assert!(keys.is_sorted());
     }
 
     #[test]
@@ -380,22 +551,39 @@ mod tests {
     }
 
     #[test]
-    fn encode_values_should_write_bytes_with_length() {
+    fn encode_values_should_end_bytes_with_zero() {
         let table = build_table();
 
         let encoded = table.encode_values(&[build_bytes("hello")]);
 
-        assert_eq!(encoded[..2], 5u16.to_le_bytes());
-        assert_eq!(&encoded[2..], b"hello");
+        assert_eq!(encoded, b"hello\x00");
     }
 
     #[test]
-    fn encode_values_should_write_int64_in_eight_bytes() {
+    fn encode_values_should_escape_zero_byte() {
+        let table = build_table();
+
+        let encoded = table.encode_values(&[Value::Bytes(vec![0x00])]);
+
+        assert_eq!(encoded, [0x01, 0x01, 0x00]);
+    }
+
+    #[test]
+    fn encode_values_should_escape_escape_byte() {
+        let table = build_table();
+
+        let encoded = table.encode_values(&[Value::Bytes(vec![0x01])]);
+
+        assert_eq!(encoded, [0x01, 0x02, 0x00]);
+    }
+
+    #[test]
+    fn encode_values_should_write_int64_big_endian_with_sign_bit_flipped() {
         let table = build_table();
 
         let encoded = table.encode_values(&[build_int64(-2)]);
 
-        assert_eq!(encoded, (-2i64).to_le_bytes());
+        assert_eq!(encoded, [0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe]);
     }
 
     #[test]
