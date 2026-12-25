@@ -48,7 +48,7 @@ pub fn make_page(marker: u8) -> Page {
 }
 
 pub fn tree_height(tree: &BTree, pager: &impl Pager) -> usize {
-    let mut node = read(pager, tree.root);
+    let mut node = read(pager, tree.root());
     let mut height = 1;
 
     while node.node_type() == NodeType::Internal {
@@ -64,7 +64,7 @@ pub fn assert_get(tree: &BTree, pager: &impl Pager, key: &str, val: &str) {
 }
 
 pub fn assert_tree_empty(tree: &BTree, pager: &impl Pager) {
-    let root = read(pager, tree.root);
+    let root = read(pager, tree.root());
 
     assert_eq!(root.node_type(), NodeType::Leaf);
     assert_eq!(root.key_count(), 1);
@@ -74,11 +74,11 @@ pub fn assert_tree_empty(tree: &BTree, pager: &impl Pager) {
 
 pub fn assert_tree_matches(tree: &BTree, memory: &MemoryPager, expected: &[Entry]) {
     let mut walk = TreeWalk { pager: memory, expected, next: 0, leaf_depth: None, reachable: 0 };
-    let root = read(memory, tree.root);
+    let root = read(memory, tree.root());
 
     assert!(root.node_type() == NodeType::Leaf || root.key_count() > 1);
 
-    walk_node(&mut walk, tree.root, &[], None, 0);
+    walk_node(&mut walk, tree.root(), &[], None, 0);
 
     assert_eq!(walk.next, expected.len());
     assert_eq!(walk.reachable, memory.live_pages());

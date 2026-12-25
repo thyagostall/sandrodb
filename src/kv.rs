@@ -4,7 +4,6 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
 use crate::btree::BTree;
-use crate::bytes::{get_u64, set_u64};
 use crate::error::{Error, Result};
 use crate::free_list::FreeList;
 use crate::node::PAGE_SIZE;
@@ -27,10 +26,7 @@ pub struct Kv {
 struct Meta {
     root: PageId,
     flushed: u64,
-    head_page: PageId,
-    head_seq: u64,
-    tail_page: PageId,
-    tail_seq: u64,
+    free: FreeList,
 }
 
 impl Kv {
@@ -48,17 +44,7 @@ impl Kv {
 
                 (free, tree)
             }
-            Some(meta) => {
-                let free = FreeList {
-                    head_page: meta.head_page,
-                    head_seq: meta.head_seq,
-                    tail_page: meta.tail_page,
-                    tail_seq: meta.tail_seq,
-                    max_seq: meta.tail_seq,
-                };
-
-                (free, BTree { root: meta.root })
-            }
+            Some(meta) => (meta.free, BTree::open(meta.root)),
         };
 
         Ok(Kv { pager, free, tree, failed: false })
@@ -85,14 +71,7 @@ impl Kv {
     }
 
     fn current_meta(&self) -> Meta {
-        Meta {
-            root: self.tree.root,
-            flushed: self.pager.flushed,
-            head_page: self.free.head_page,
-            head_seq: self.free.head_seq,
-            tail_page: self.free.tail_page,
-            tail_seq: self.free.tail_seq,
-        }
+        Meta { root: self.tree.root(), flushed: self.pager.flushed(), free: self.free }
     }
 
     fn commit_or_revert(&mut self, before: Meta) -> Result<()> {
@@ -117,11 +96,8 @@ impl Kv {
 
     fn revert(&mut self, before: Meta) {
         self.pager.discard(before.flushed);
-        self.tree.root = before.root;
-        self.free.head_page = before.head_page;
-        self.free.head_seq = before.head_seq;
-        self.free.tail_page = before.tail_page;
-        self.free.tail_seq = before.tail_seq;
+        self.tree = BTree::open(before.root);
+        self.free = before.free;
     }
 
     fn commit(&mut self) -> io::Result<()> {
@@ -147,56 +123,58 @@ fn open_file_synced(path: &Path) -> io::Result<File> {
 
 fn read_meta(file: &File, file_size: u64) -> Result<Meta> {
     let mut page = [0; META_SIZE];
-    let bytes_read = file.read_at(&mut page, 0)?;
 
-    if bytes_read != META_SIZE || &page[..8] != MAGIC || get_u64(&page[8..]) != FORMAT_VERSION {
+    if file.read_at(&mut page, 0)? != META_SIZE {
         return Err(Error::BadFile);
     }
 
-    let flushed = get_u64(&page[24..]);
-    let page_id = |pos: usize| page_id_on_disk(get_u64(&page[pos..]), flushed).ok_or(Error::BadFile);
-
-    let meta_on_disk = Meta {
-        root: page_id(16)?,
-        flushed,
-        head_page: page_id(32)?,
-        head_seq: get_u64(&page[40..]),
-        tail_page: page_id(48)?,
-        tail_seq: get_u64(&page[56..]),
-    };
-
-    let seqs_valid = meta_on_disk.head_seq <= meta_on_disk.tail_seq;
-    let fits_in_file = flushed <= file_size / PAGE_SIZE as u64;
-
-    if !seqs_valid || !fits_in_file {
-        return Err(Error::BadFile);
-    }
-
-    Ok(meta_on_disk)
-}
-
-fn page_id_on_disk(raw: u64, flushed: u64) -> Option<PageId> {
-    (raw != 0 && raw < flushed).then(|| PageId::new(raw))
+    Meta::decode(&page, file_size)
 }
 
 fn write_meta(file: &File, meta_to_write: Meta) -> io::Result<()> {
-    file.write_all_at(&encode_meta(meta_to_write), 0)?;
+    file.write_all_at(&meta_to_write.encode(), 0)?;
     file.sync_all()
 }
 
-fn encode_meta(meta_to_write: Meta) -> [u8; META_SIZE] {
-    let mut page = [0; META_SIZE];
+impl Meta {
+    fn decode(page: &[u8; META_SIZE], file_size: u64) -> Result<Meta> {
+        let (words, _) = page.as_chunks::<8>();
+        let fields: [u64; META_SIZE / 8] = std::array::from_fn(|i| u64::from_le_bytes(words[i]));
+        let [magic, version, root, flushed, free_list @ ..] = fields;
 
-    page[..8].copy_from_slice(MAGIC);
-    set_u64(&mut page[8..], FORMAT_VERSION);
-    set_u64(&mut page[16..], meta_to_write.root.raw());
-    set_u64(&mut page[24..], meta_to_write.flushed);
-    set_u64(&mut page[32..], meta_to_write.head_page.raw());
-    set_u64(&mut page[40..], meta_to_write.head_seq);
-    set_u64(&mut page[48..], meta_to_write.tail_page.raw());
-    set_u64(&mut page[56..], meta_to_write.tail_seq);
+        let header_valid = magic == u64::from_le_bytes(*MAGIC) && version == FORMAT_VERSION;
+        let fits_in_file = flushed <= file_size / PAGE_SIZE as u64;
 
-    page
+        if !header_valid || !fits_in_file {
+            return Err(Error::BadFile);
+        }
+
+        let root = PageId::from_disk(root, flushed).ok_or(Error::BadFile)?;
+        let free = FreeList::from_disk(free_list, flushed).ok_or(Error::BadFile)?;
+
+        Ok(Meta { root, flushed, free })
+    }
+
+    fn encode(&self) -> [u8; META_SIZE] {
+        let [head_page, head_seq, tail_page, tail_seq] = self.free.to_disk();
+        let fields = [
+            u64::from_le_bytes(*MAGIC),
+            FORMAT_VERSION,
+            self.root.raw(),
+            self.flushed,
+            head_page,
+            head_seq,
+            tail_page,
+            tail_seq,
+        ];
+        let mut page = [0; META_SIZE];
+
+        for (slot, field) in page.as_chunks_mut::<8>().0.iter_mut().zip(fields) {
+            *slot = field.to_le_bytes();
+        }
+
+        page
+    }
 }
 
 #[cfg(test)]
@@ -204,6 +182,7 @@ mod tests {
     use std::os::fd::{AsRawFd, RawFd};
 
     use super::*;
+    use crate::bytes::{get_u64, set_u64};
     use crate::test_helpers::{assert_tree_empty, temp_path};
 
     const MANY: usize = 2000;
@@ -271,12 +250,12 @@ mod tests {
         db.pager.file().read_exact_at(&mut meta, 0).unwrap();
         assert_eq!(&meta[..8], b"SandroDB");
         assert_eq!(get_u64(&meta[8..]), 2);
-        assert_eq!(get_u64(&meta[16..]), db.tree.root.raw());
-        assert_eq!(get_u64(&meta[24..]), db.pager.flushed);
-        assert_eq!(get_u64(&meta[32..]), db.free.head_page.raw());
-        assert_eq!(get_u64(&meta[40..]), db.free.head_seq);
-        assert_eq!(get_u64(&meta[48..]), db.free.tail_page.raw());
-        assert_eq!(get_u64(&meta[56..]), db.free.tail_seq);
+        assert_eq!(get_u64(&meta[16..]), db.tree.root().raw());
+        assert_eq!(get_u64(&meta[24..]), db.pager.flushed());
+
+        for (i, field) in db.free.to_disk().into_iter().enumerate() {
+            assert_eq!(get_u64(&meta[32 + 8 * i..]), field);
+        }
     }
 
     #[test]

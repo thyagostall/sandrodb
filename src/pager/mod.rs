@@ -14,6 +14,10 @@ impl PageId {
         PageId(raw)
     }
 
+    pub fn from_disk(raw: u64, page_count: u64) -> Option<PageId> {
+        (raw != 0 && raw < page_count).then_some(PageId(raw))
+    }
+
     pub fn raw(self) -> u64 {
         self.0
     }

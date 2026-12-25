@@ -3,10 +3,18 @@ use crate::node::{ChildRef, HEADER_SIZE, MAX_KEY_SIZE, MAX_VAL_SIZE, Node, NodeT
 use crate::pager::{PageId, Pager};
 
 pub struct BTree {
-    pub root: PageId,
+    root: PageId,
 }
 
 impl BTree {
+    pub fn open(root: PageId) -> BTree {
+        BTree { root }
+    }
+
+    pub fn root(&self) -> PageId {
+        self.root
+    }
+
     pub fn create(pager: &mut impl Pager) -> BTree {
         let sentinel: (&[u8], &[u8]) = (b"", b"");
 

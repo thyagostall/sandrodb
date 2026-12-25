@@ -7,12 +7,12 @@ pub const CAPACITY: u64 = ((PAGE_SIZE - HEADER_SIZE) / 8) as u64;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct FreeList {
-    pub head_page: PageId,
-    pub head_seq: u64,
-    pub tail_page: PageId,
-    pub tail_seq: u64,
+    head_page: PageId,
+    head_seq: u64,
+    tail_page: PageId,
+    tail_seq: u64,
 
-    pub max_seq: u64,
+    max_seq: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -26,6 +26,18 @@ impl FreeList {
         let first_page = new_list_page(pager);
 
         FreeList { head_page: first_page, head_seq: 0, tail_page: first_page, tail_seq: 0, max_seq: 0 }
+    }
+
+    pub fn from_disk(fields: [u64; 4], page_count: u64) -> Option<FreeList> {
+        let [head_page, head_seq, tail_page, tail_seq] = fields;
+        let head_page = PageId::from_disk(head_page, page_count)?;
+        let tail_page = PageId::from_disk(tail_page, page_count)?;
+
+        (head_seq <= tail_seq).then_some(FreeList { head_page, head_seq, tail_page, tail_seq, max_seq: tail_seq })
+    }
+
+    pub fn to_disk(&self) -> [u64; 4] {
+        [self.head_page.raw(), self.head_seq, self.tail_page.raw(), self.tail_seq]
     }
 
     pub fn pop(&mut self, pager: &mut impl Pager) -> Option<PageId> {

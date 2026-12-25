@@ -18,7 +18,7 @@ pub struct FilePager {
     chunks: Vec<Mmap>,
     chunks_byte_size: u64,
 
-    pub flushed: u64,
+    flushed: u64,
     appended: u64,
 
     pending: Vec<PendingPage>,
@@ -36,6 +36,10 @@ impl FilePager {
 
         pager.extend_mapping(flushed * PAGE_SIZE as u64)?;
         Ok(pager)
+    }
+
+    pub fn flushed(&self) -> u64 {
+        self.flushed
     }
 
     pub fn file(&self) -> &File {

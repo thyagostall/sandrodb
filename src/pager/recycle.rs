@@ -61,12 +61,11 @@ mod tests {
     fn store_should_append_when_list_is_empty() {
         let mut memory = MemoryPager::new();
         let mut list = FreeList::create(&mut memory);
-        let head_page = list.head_page;
         let mut recycle = RecyclePager::new(&mut memory, &mut list);
 
         let id = recycle.store(&make_page(0xAA));
 
-        assert_eq!(id.raw(), head_page.raw() + 1);
+        assert_eq!(id, PageId::new(2));
         assert_eq!(recycle.get(id)[PAGE_SIZE - 1], 0xAA);
     }
 
