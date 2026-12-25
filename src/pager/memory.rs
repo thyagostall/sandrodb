@@ -1,8 +1,8 @@
-use super::{Pager, assert_fits_in_page, assert_valid_id};
-use crate::node::PAGE_SIZE;
+use super::{Pager, assert_valid_id};
+use crate::node::Page;
 
 pub struct MemoryPager {
-    pages: Vec<Option<Vec<u8>>>,
+    pages: Vec<Option<Box<Page>>>,
 }
 
 impl MemoryPager {
@@ -14,7 +14,7 @@ impl MemoryPager {
         self.pages.iter().filter(|page| page.is_some()).count() as u64
     }
 
-    fn page(&self, id: u64) -> &Vec<u8> {
+    fn page(&self, id: u64) -> &Page {
         assert_valid_id(id);
 
         self.pages.get(id as usize).and_then(Option::as_ref).expect("page is not stored")
@@ -28,18 +28,16 @@ impl Default for MemoryPager {
 }
 
 impl Pager for MemoryPager {
-    fn get(&self, id: u64) -> &[u8] {
+    fn get(&self, id: u64) -> &Page {
         self.page(id)
     }
 
-    fn store(&mut self, page: &[u8]) -> u64 {
-        assert_fits_in_page(page);
-
-        self.pages.push(Some(page[..PAGE_SIZE].to_vec()));
+    fn store(&mut self, page: &Page) -> u64 {
+        self.pages.push(Some(Box::new(*page)));
         self.pages.len() as u64 - 1
     }
 
-    fn get_mut(&mut self, id: u64) -> &mut [u8] {
+    fn get_mut(&mut self, id: u64) -> &mut Page {
         self.page(id);
 
         self.pages[id as usize].as_mut().unwrap()
@@ -55,6 +53,7 @@ impl Pager for MemoryPager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node::PAGE_SIZE;
     use crate::test_helpers::make_page;
 
     #[test]
@@ -75,7 +74,7 @@ mod tests {
 
         let id = memory.store(&page);
 
-        assert_eq!(memory.get(id), page);
+        assert_eq!(memory.get(id), &page);
     }
 
     #[test]
@@ -111,16 +110,5 @@ mod tests {
         for i in 1..=100u8 {
             assert_eq!(memory.get(u64::from(i))[PAGE_SIZE - 1], i);
         }
-    }
-
-    #[test]
-    fn store_should_copy_page() {
-        let mut memory = MemoryPager::new();
-        let mut page = make_page(0xAA);
-
-        let id = memory.store(&page);
-        page[PAGE_SIZE - 1] = 0xBB;
-
-        assert_eq!(memory.get(id)[PAGE_SIZE - 1], 0xAA);
     }
 }

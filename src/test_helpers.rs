@@ -3,7 +3,7 @@ use std::fs::File;
 use tempfile::{NamedTempFile, TempPath};
 
 use crate::btree::BTree;
-use crate::node::{self, INTERNAL, LEAF, MAX_KEY_SIZE, MAX_VAL_SIZE, PAGE_SIZE};
+use crate::node::{MAX_KEY_SIZE, MAX_VAL_SIZE, Node, NodeType, PAGE_SIZE, Page};
 use crate::pager::Pager;
 use crate::pager::memory::MemoryPager;
 
@@ -39,20 +39,20 @@ pub fn long_key(i: usize) -> Vec<u8> {
     key
 }
 
-pub fn make_page(marker: u8) -> Vec<u8> {
-    let mut page = vec![0; PAGE_SIZE];
+pub fn make_page(marker: u8) -> Page {
+    let mut page = [0; PAGE_SIZE];
 
-    node::set_type(&mut page, LEAF);
+    page[0] = NodeType::Leaf as u8;
     page[PAGE_SIZE - 1] = marker;
     page
 }
 
 pub fn tree_height(tree: &BTree, pager: &impl Pager) -> usize {
-    let mut node = pager.get(tree.root);
+    let mut node = read(pager, tree.root);
     let mut height = 1;
 
-    while node::get_type(node) == INTERNAL {
-        node = pager.get(node::get_ptr(node, 0));
+    while node.node_type() == NodeType::Internal {
+        node = read(pager, node.ptr(0));
         height += 1;
     }
 
@@ -64,19 +64,19 @@ pub fn assert_get(tree: &BTree, pager: &impl Pager, key: &str, val: &str) {
 }
 
 pub fn assert_tree_empty(tree: &BTree, pager: &impl Pager) {
-    let root = pager.get(tree.root);
+    let root = read(pager, tree.root);
 
-    assert_eq!(node::get_type(root), LEAF);
-    assert_eq!(node::get_key_count(root), 1);
-    assert!(node::get_key(root, 0).is_empty());
-    assert!(node::get_val(root, 0).is_empty());
+    assert_eq!(root.node_type(), NodeType::Leaf);
+    assert_eq!(root.key_count(), 1);
+    assert!(root.key(0).is_empty());
+    assert!(root.val(0).is_empty());
 }
 
 pub fn assert_tree_matches(tree: &BTree, memory: &MemoryPager, expected: &[Entry]) {
     let mut walk = TreeWalk { pager: memory, expected, next: 0, leaf_depth: None, reachable: 0 };
-    let root = memory.get(tree.root);
+    let root = read(memory, tree.root);
 
-    assert!(node::get_type(root) == LEAF || node::get_key_count(root) > 1);
+    assert!(root.node_type() == NodeType::Leaf || root.key_count() > 1);
 
     walk_node(&mut walk, tree.root, &[], None, 0);
 
@@ -84,29 +84,33 @@ pub fn assert_tree_matches(tree: &BTree, memory: &MemoryPager, expected: &[Entry
     assert_eq!(walk.reachable, memory.live_pages());
 }
 
+fn read(pager: &impl Pager, id: u64) -> Node<&[u8]> {
+    Node::new(pager.get(id).as_slice())
+}
+
 fn walk_node(walk: &mut TreeWalk, id: u64, low: &[u8], high: Option<&[u8]>, depth: usize) {
-    let node = walk.pager.get(id);
-    let count = node::get_key_count(node);
+    let node = read(walk.pager, id);
+    let count = node.key_count();
     walk.reachable += 1;
 
     assert!(count > 0);
-    assert!(node::get_size(node) <= PAGE_SIZE);
-    assert_eq!(node::get_key(node, 0), low);
+    assert!(node.size() <= PAGE_SIZE);
+    assert_eq!(node.key(0), low);
 
     for i in 0..count {
-        let key = node::get_key(node, i);
+        let key = node.key(i);
 
-        assert!(i == 0 || node::get_key(node, i - 1) < key);
+        assert!(i == 0 || node.key(i - 1) < key);
         assert!(high.is_none_or(|high| key < high));
     }
 
-    if node::get_type(node) == LEAF {
+    if node.node_type() == NodeType::Leaf {
         assert!(walk.leaf_depth.is_none_or(|leaf_depth| leaf_depth == depth));
         walk.leaf_depth = Some(depth);
 
         for i in 0..count {
-            let key = node::get_key(node, i);
-            assert_eq!(node::get_ptr(node, i), 0);
+            let key = node.key(i);
+            assert_eq!(node.ptr(i), 0);
 
             if key.is_empty() {
                 continue;
@@ -114,7 +118,7 @@ fn walk_node(walk: &mut TreeWalk, id: u64, low: &[u8], high: Option<&[u8]>, dept
 
             let expected = &walk.expected[walk.next];
             assert_eq!(key, expected.key);
-            assert_eq!(node::get_val(node, i), expected.val);
+            assert_eq!(node.val(i), expected.val);
             walk.next += 1;
         }
 
@@ -122,10 +126,10 @@ fn walk_node(walk: &mut TreeWalk, id: u64, low: &[u8], high: Option<&[u8]>, dept
     }
 
     for i in 0..count {
-        let child_high = if i + 1 < count { Some(node::get_key(node, i + 1)) } else { high };
+        let child_high = if i + 1 < count { Some(node.key(i + 1)) } else { high };
 
-        assert!(node::get_val(node, i).is_empty());
-        walk_node(walk, node::get_ptr(node, i), node::get_key(node, i), child_high, depth + 1);
+        assert!(node.val(i).is_empty());
+        walk_node(walk, node.ptr(i), node.key(i), child_high, depth + 1);
     }
 }
 

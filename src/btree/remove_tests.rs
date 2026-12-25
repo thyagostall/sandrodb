@@ -78,8 +78,8 @@ fn remove_should_remove_first_key_of_leaf() {
     let mut memory = MemoryPager::new();
     let mut tree = BTree::create(&mut memory);
     let mut expected = insert_numbered(&mut tree, &mut memory);
-    let root = memory.get(tree.root);
-    let first_key = node::get_key(memory.get(node::get_ptr(root, 1)), 0).to_vec();
+    let root = read(&memory, tree.root);
+    let first_key = read(&memory, root.ptr(1)).key(0).to_vec();
     let index = expected.iter().position(|entry| entry.key == first_key).unwrap();
     expected.remove(index);
 
@@ -105,7 +105,7 @@ fn remove_should_leave_empty_tree_after_removing_all_keys() {
     let mut memory = MemoryPager::new();
     let mut tree = BTree::create(&mut memory);
     let numbered = insert_numbered(&mut tree, &mut memory);
-    assert_eq!(node::get_type(memory.get(tree.root)), INTERNAL);
+    assert_eq!(read(&memory, tree.root).node_type(), NodeType::Internal);
 
     for entry in &numbered {
         tree.remove(&mut memory, &entry.key).unwrap();
@@ -217,7 +217,7 @@ fn remove_should_keep_middle_child_between_full_siblings() {
 
     tree.remove(&mut memory, b"b2").unwrap();
 
-    assert_eq!(node::get_key_count(memory.get(tree.root)), 3);
+    assert_eq!(read(&memory, tree.root).key_count(), 3);
     assert_tree_matches(&tree, &memory, &expected);
 }
 
@@ -233,7 +233,7 @@ fn remove_should_keep_last_child_next_to_full_left_sibling() {
 
     tree.remove(&mut memory, b"b2").unwrap();
 
-    assert_eq!(node::get_key_count(memory.get(tree.root)), 2);
+    assert_eq!(read(&memory, tree.root).key_count(), 2);
     assert_tree_matches(&tree, &memory, &expected);
 }
 
@@ -249,7 +249,7 @@ fn remove_should_split_internal_node_when_parent_key_grows() {
     tree.remove(&mut memory, b"00001").unwrap();
 
     assert_eq!(tree_height(&tree, &memory), 3);
-    assert_eq!(node::get_key_count(memory.get(tree.root)), 3);
+    assert_eq!(read(&memory, tree.root).key_count(), 3);
     assert_tree_matches(&tree, &memory, &growing);
 }
 
@@ -322,28 +322,15 @@ fn store_sentinel_leaf(memory: &mut MemoryPager) -> u64 {
 }
 
 fn store_leaf(memory: &mut MemoryPager, entries: &[Entry]) -> u64 {
-    let mut node = vec![0; PAGE_SIZE];
+    let entries: Vec<(&[u8], &[u8])> =
+        entries.iter().map(|entry| (entry.key.as_slice(), entry.val.as_slice())).collect();
 
-    node::set_type(&mut node, LEAF);
-    node::set_key_count(&mut node, entries.len() as u16);
-
-    for (i, entry) in entries.iter().enumerate() {
-        node::set_entry(&mut node, i as u16, 0, &entry.key, &entry.val);
-    }
-
-    memory.store(&node)
+    memory.store(Node::leaf(&entries).page())
 }
 
 fn store_internal(memory: &mut MemoryPager, children: &[u64]) -> u64 {
-    let mut node = vec![0; PAGE_SIZE];
+    let first_keys: Vec<Vec<u8>> = children.iter().map(|&child| read(memory, child).key(0).to_vec()).collect();
+    let children: Vec<ChildRef> = children.iter().zip(&first_keys).map(|(&id, key)| ChildRef { id, key }).collect();
 
-    node::set_type(&mut node, INTERNAL);
-    node::set_key_count(&mut node, children.len() as u16);
-
-    for (i, &child) in children.iter().enumerate() {
-        let first_key = node::get_key(memory.get(child), 0).to_vec();
-        node::set_entry(&mut node, i as u16, child, &first_key, b"");
-    }
-
-    memory.store(&node)
+    memory.store(Node::internal(&children).page())
 }

@@ -4,287 +4,347 @@ pub const PAGE_SIZE: usize = 4096;
 pub const MAX_KEY_SIZE: usize = 1000;
 pub const MAX_VAL_SIZE: usize = 3000;
 
-pub const TYPE_POS: usize = 0;
-pub const KEY_COUNT_POS: usize = 2;
+pub type Page = [u8; PAGE_SIZE];
 
-pub const KV_KEY_LEN_POS: usize = 0;
-pub const KV_VAL_LEN_POS: usize = 2;
+const TYPE_POS: usize = 0;
+const KEY_COUNT_POS: usize = 2;
+
+const KV_KEY_LEN_POS: usize = 0;
+const KV_VAL_LEN_POS: usize = 2;
 
 pub const HEADER_SIZE: usize = 4;
-pub const POINTER_SIZE: usize = 8;
-pub const OFFSET_SIZE: usize = 2;
-pub const KV_SIZES_SIZE: usize = 4;
+const POINTER_SIZE: usize = 8;
+const OFFSET_SIZE: usize = 2;
+const KV_SIZES_SIZE: usize = 4;
 
 const _: () = assert!(
     HEADER_SIZE + POINTER_SIZE + OFFSET_SIZE + KV_SIZES_SIZE + MAX_KEY_SIZE + MAX_VAL_SIZE <= PAGE_SIZE,
     "a node with one max-size key-value must fit in a page"
 );
 
-pub const INTERNAL: u16 = 1;
-pub const LEAF: u16 = 2;
-
-#[derive(Debug, PartialEq)]
-pub struct Position {
-    pub index: u16,
-    pub found: bool,
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[repr(u16)]
+pub enum NodeType {
+    Internal = 1,
+    Leaf = 2,
 }
 
-pub struct ChildRef {
+pub struct Node<B> {
+    data: B,
+}
+
+pub struct ChildRef<'a> {
     pub id: u64,
-    pub key: Vec<u8>,
+    pub key: &'a [u8],
 }
 
-pub fn split(old: &[u8]) -> Vec<Vec<u8>> {
-    let count = get_key_count(old);
-
-    if range_size(old, 0, count) <= PAGE_SIZE {
-        return vec![build_from_range(old, 0, count)];
+impl<B: AsRef<[u8]>> Node<B> {
+    pub fn new(data: B) -> Node<B> {
+        Node { data }
     }
 
-    let right_start = find_split_point(old, 0, count);
-
-    if range_size(old, 0, right_start) <= PAGE_SIZE {
-        return vec![build_from_range(old, 0, right_start), build_from_range(old, right_start, count)];
-    }
-
-    let middle_start = find_split_point(old, 0, right_start);
-
-    vec![
-        build_from_range(old, 0, middle_start),
-        build_from_range(old, middle_start, right_start),
-        build_from_range(old, right_start, count),
-    ]
-}
-
-fn find_split_point(node: &[u8], from: u16, to: u16) -> u16 {
-    let mut split = from + (to - from) / 2;
-
-    while range_size(node, from, split) > PAGE_SIZE {
-        split -= 1;
-    }
-    assert!(split > from);
-
-    while range_size(node, split, to) > PAGE_SIZE {
-        split += 1;
-    }
-    assert!(split < to);
-
-    split
-}
-
-fn build_from_range(old: &[u8], from: u16, to: u16) -> Vec<u8> {
-    assert!(range_size(old, from, to) <= PAGE_SIZE);
-
-    let mut new = vec![0; PAGE_SIZE];
-    let count = to - from;
-
-    set_type(&mut new, get_type(old));
-    set_key_count(&mut new, count);
-    copy_entries(&mut new, 0, old, from, count);
-
-    new
-}
-
-fn range_size(node: &[u8], from: u16, to: u16) -> usize {
-    HEADER_SIZE + (POINTER_SIZE + OFFSET_SIZE) * usize::from(to - from) + usize::from(get_offset(node, to))
-        - usize::from(get_offset(node, from))
-}
-
-pub fn leaf_insert(new: &mut [u8], old: &[u8], i: u16, key: &[u8], val: &[u8]) {
-    let old_count = get_key_count(old);
-    assert!(i <= old_count);
-
-    set_type(new, LEAF);
-    set_key_count(new, old_count + 1);
-
-    copy_entries(new, 0, old, 0, i);
-    set_entry(new, i, 0, key, val);
-    copy_entries(new, i + 1, old, i, old_count - i);
-}
-
-pub fn leaf_update(new: &mut [u8], old: &[u8], i: u16, key: &[u8], val: &[u8]) {
-    let old_count = get_key_count(old);
-    assert!(i < old_count);
-
-    set_type(new, LEAF);
-    set_key_count(new, old_count);
-
-    copy_entries(new, 0, old, 0, i);
-    set_entry(new, i, 0, key, val);
-    copy_entries(new, i + 1, old, i + 1, old_count - i - 1);
-}
-
-pub fn leaf_remove(new: &mut [u8], old: &[u8], i: u16) {
-    let old_count = get_key_count(old);
-    assert!(i < old_count);
-
-    set_type(new, LEAF);
-    set_key_count(new, old_count - 1);
-
-    copy_entries(new, 0, old, 0, i);
-    copy_entries(new, i, old, i + 1, old_count - i - 1);
-}
-
-pub fn replace_children(new: &mut [u8], old: &[u8], index: u16, replaced: u16, children: &[ChildRef]) {
-    let old_count = get_key_count(old);
-    assert!(replaced > 0);
-    assert!(index + replaced <= old_count);
-
-    let count = children.len() as u16;
-    let after = index + replaced;
-    let after_count = old_count - after;
-
-    set_type(new, INTERNAL);
-    set_key_count(new, old_count - replaced + count);
-
-    copy_entries(new, 0, old, 0, index);
-
-    for (k, child) in children.iter().enumerate() {
-        set_entry(new, index + k as u16, child.id, &child.key, &[]);
-    }
-
-    copy_entries(new, index + count, old, after, after_count);
-}
-
-pub fn merge(new: &mut [u8], left: &[u8], right: &[u8]) {
-    let left_count = get_key_count(left);
-    let right_count = get_key_count(right);
-
-    assert_eq!(get_type(left), get_type(right));
-
-    set_type(new, get_type(left));
-    set_key_count(new, left_count + right_count);
-
-    copy_entries(new, 0, left, 0, left_count);
-    copy_entries(new, left_count, right, 0, right_count);
-
-    assert!(get_size(new) <= PAGE_SIZE);
-}
-
-pub fn find_position(node: &[u8], key: &[u8]) -> Position {
-    let count = get_key_count(node);
-
-    for i in 0..count {
-        let existing = get_key(node, i);
-
-        if existing == key {
-            return Position { index: i, found: true };
-        }
-
-        if existing > key {
-            return Position { index: i, found: false };
+    pub fn node_type(&self) -> NodeType {
+        match get_u16(&self.bytes()[TYPE_POS..]) {
+            1 => NodeType::Internal,
+            2 => NodeType::Leaf,
+            other => panic!("unknown node type {other}"),
         }
     }
 
-    Position { index: count, found: false }
-}
+    pub fn key_count(&self) -> usize {
+        usize::from(get_u16(&self.bytes()[KEY_COUNT_POS..]))
+    }
 
-pub fn copy_entries(new: &mut [u8], dst: u16, old: &[u8], src: u16, n: u16) {
-    for i in 0..n {
-        let from = src + i;
-        let to = dst + i;
+    pub fn ptr(&self, i: usize) -> u64 {
+        assert!(i < self.key_count());
 
-        set_entry(new, to, get_ptr(old, from), get_key(old, from), get_val(old, from));
+        get_u64(&self.bytes()[HEADER_SIZE + POINTER_SIZE * i..])
+    }
+
+    pub fn key(&self, i: usize) -> &[u8] {
+        let (key_start, key_len, _) = self.kv_layout(i);
+
+        &self.bytes()[key_start..key_start + key_len]
+    }
+
+    pub fn val(&self, i: usize) -> &[u8] {
+        let (key_start, key_len, val_len) = self.kv_layout(i);
+        let val_start = key_start + key_len;
+
+        &self.bytes()[val_start..val_start + val_len]
+    }
+
+    pub fn size(&self) -> usize {
+        self.kv_pos(self.key_count())
+    }
+
+    pub fn find_position(&self, key: &[u8]) -> Result<usize, usize> {
+        for i in 0..self.key_count() {
+            let existing = self.key(i);
+
+            if existing == key {
+                return Ok(i);
+            }
+
+            if existing > key {
+                return Err(i);
+            }
+        }
+
+        Err(self.key_count())
+    }
+
+    pub fn split(&self) -> Vec<Node<Vec<u8>>> {
+        let count = self.key_count();
+
+        if self.range_size(0, count) <= PAGE_SIZE {
+            return vec![self.build_from_range(0, count)];
+        }
+
+        let right_start = self.find_split_point(0, count);
+
+        if self.range_size(0, right_start) <= PAGE_SIZE {
+            return vec![self.build_from_range(0, right_start), self.build_from_range(right_start, count)];
+        }
+
+        let middle_start = self.find_split_point(0, right_start);
+
+        vec![
+            self.build_from_range(0, middle_start),
+            self.build_from_range(middle_start, right_start),
+            self.build_from_range(right_start, count),
+        ]
+    }
+
+    fn find_split_point(&self, from: usize, to: usize) -> usize {
+        let mut split = from + (to - from) / 2;
+
+        while self.range_size(from, split) > PAGE_SIZE {
+            split -= 1;
+        }
+        assert!(split > from);
+
+        while self.range_size(split, to) > PAGE_SIZE {
+            split += 1;
+        }
+        assert!(split < to);
+
+        split
+    }
+
+    fn build_from_range(&self, from: usize, to: usize) -> Node<Vec<u8>> {
+        assert!(self.range_size(from, to) <= PAGE_SIZE);
+
+        let mut new = Node::empty(self.node_type(), to - from, PAGE_SIZE);
+
+        new.copy_entries(0, self, from, to - from);
+        new
+    }
+
+    fn range_size(&self, from: usize, to: usize) -> usize {
+        HEADER_SIZE + (POINTER_SIZE + OFFSET_SIZE) * (to - from) + self.offset(to) - self.offset(from)
+    }
+
+    fn kv_layout(&self, i: usize) -> (usize, usize, usize) {
+        assert!(i < self.key_count());
+
+        let kv = self.kv_pos(i);
+        let key_len = usize::from(get_u16(&self.bytes()[kv + KV_KEY_LEN_POS..]));
+        let val_len = usize::from(get_u16(&self.bytes()[kv + KV_VAL_LEN_POS..]));
+
+        (kv + KV_SIZES_SIZE, key_len, val_len)
+    }
+
+    fn kv_pos(&self, i: usize) -> usize {
+        HEADER_SIZE + (POINTER_SIZE + OFFSET_SIZE) * self.key_count() + self.offset(i)
+    }
+
+    fn offset(&self, i: usize) -> usize {
+        if i == 0 {
+            return 0;
+        }
+
+        usize::from(get_u16(&self.bytes()[self.offset_pos(i)..]))
+    }
+
+    fn offset_pos(&self, i: usize) -> usize {
+        assert!(1 <= i && i <= self.key_count());
+
+        HEADER_SIZE + POINTER_SIZE * self.key_count() + OFFSET_SIZE * (i - 1)
+    }
+
+    fn bytes(&self) -> &[u8] {
+        self.data.as_ref()
     }
 }
 
-pub fn set_entry(node: &mut [u8], i: u16, ptr: u64, key: &[u8], val: &[u8]) {
-    set_ptr(node, i, ptr);
-    set_kv(node, i, key, val);
+impl<'a> Node<&'a [u8]> {
+    pub fn into_val(self, i: usize) -> &'a [u8] {
+        let (key_start, key_len, val_len) = self.kv_layout(i);
+        let val_start = key_start + key_len;
+
+        &self.data[val_start..val_start + val_len]
+    }
 }
 
-pub fn get_size(node: &[u8]) -> usize {
-    kv_pos(node, get_key_count(node))
-}
+impl Node<Vec<u8>> {
+    pub fn leaf(entries: &[(&[u8], &[u8])]) -> Node<Vec<u8>> {
+        let mut new = Node::empty(NodeType::Leaf, entries.len(), PAGE_SIZE);
 
-pub fn get_key(node: &[u8], i: u16) -> &[u8] {
-    assert!(i < get_key_count(node));
+        for (i, (key, val)) in entries.iter().enumerate() {
+            new.set_entry(i, 0, key, val);
+        }
 
-    let kv = kv_pos(node, i);
-    let key_len = usize::from(get_u16(&node[kv + KV_KEY_LEN_POS..]));
-    let key_start = kv + KV_SIZES_SIZE;
-
-    &node[key_start..key_start + key_len]
-}
-
-pub fn get_val(node: &[u8], i: u16) -> &[u8] {
-    assert!(i < get_key_count(node));
-
-    let kv = kv_pos(node, i);
-    let key_len = usize::from(get_u16(&node[kv + KV_KEY_LEN_POS..]));
-    let val_len = usize::from(get_u16(&node[kv + KV_VAL_LEN_POS..]));
-    let val_start = kv + KV_SIZES_SIZE + key_len;
-
-    &node[val_start..val_start + val_len]
-}
-
-pub fn set_kv(node: &mut [u8], i: u16, key: &[u8], val: &[u8]) {
-    assert!(i < get_key_count(node));
-
-    let kv = kv_pos(node, i);
-    let key_start = kv + KV_SIZES_SIZE;
-    let val_start = key_start + key.len();
-
-    set_u16(&mut node[kv + KV_KEY_LEN_POS..], key.len() as u16);
-    set_u16(&mut node[kv + KV_VAL_LEN_POS..], val.len() as u16);
-    node[key_start..val_start].copy_from_slice(key);
-    node[val_start..val_start + val.len()].copy_from_slice(val);
-
-    let kv_size = (KV_SIZES_SIZE + key.len() + val.len()) as u16;
-    let next_offset = get_offset(node, i) + kv_size;
-    set_offset(node, i + 1, next_offset);
-}
-
-fn kv_pos(node: &[u8], i: u16) -> usize {
-    HEADER_SIZE + (POINTER_SIZE + OFFSET_SIZE) * usize::from(get_key_count(node)) + usize::from(get_offset(node, i))
-}
-
-pub fn get_offset(node: &[u8], i: u16) -> u16 {
-    if i == 0 {
-        return 0;
+        new
     }
 
-    get_u16(&node[offset_pos(node, i)..])
+    pub fn internal(children: &[ChildRef]) -> Node<Vec<u8>> {
+        let mut new = Node::empty(NodeType::Internal, children.len(), PAGE_SIZE);
+
+        for (i, child) in children.iter().enumerate() {
+            new.set_entry(i, child.id, child.key, &[]);
+        }
+
+        new
+    }
+
+    pub fn leaf_insert(old: &Node<impl AsRef<[u8]>>, i: usize, key: &[u8], val: &[u8]) -> Node<Vec<u8>> {
+        let old_count = old.key_count();
+        assert!(i <= old_count);
+
+        let mut new = Node::empty(NodeType::Leaf, old_count + 1, 2 * PAGE_SIZE);
+
+        new.copy_entries(0, old, 0, i);
+        new.set_entry(i, 0, key, val);
+        new.copy_entries(i + 1, old, i, old_count - i);
+        new
+    }
+
+    pub fn leaf_update(old: &Node<impl AsRef<[u8]>>, i: usize, key: &[u8], val: &[u8]) -> Node<Vec<u8>> {
+        let old_count = old.key_count();
+        assert!(i < old_count);
+
+        let mut new = Node::empty(NodeType::Leaf, old_count, 2 * PAGE_SIZE);
+
+        new.copy_entries(0, old, 0, i);
+        new.set_entry(i, 0, key, val);
+        new.copy_entries(i + 1, old, i + 1, old_count - i - 1);
+        new
+    }
+
+    pub fn leaf_remove(old: &Node<impl AsRef<[u8]>>, i: usize) -> Node<Vec<u8>> {
+        let old_count = old.key_count();
+        assert!(i < old_count);
+
+        let mut new = Node::empty(NodeType::Leaf, old_count - 1, PAGE_SIZE);
+
+        new.copy_entries(0, old, 0, i);
+        new.copy_entries(i, old, i + 1, old_count - i - 1);
+        new
+    }
+
+    pub fn replace_children(
+        old: &Node<impl AsRef<[u8]>>,
+        index: usize,
+        replaced: usize,
+        children: &[ChildRef],
+    ) -> Node<Vec<u8>> {
+        let old_count = old.key_count();
+        assert!(replaced > 0);
+        assert!(index + replaced <= old_count);
+
+        let after = index + replaced;
+        let mut new = Node::empty(NodeType::Internal, old_count - replaced + children.len(), 2 * PAGE_SIZE);
+
+        new.copy_entries(0, old, 0, index);
+
+        for (k, child) in children.iter().enumerate() {
+            new.set_entry(index + k, child.id, child.key, &[]);
+        }
+
+        new.copy_entries(index + children.len(), old, after, old_count - after);
+        new
+    }
+
+    pub fn merge(left: &Node<impl AsRef<[u8]>>, right: &Node<impl AsRef<[u8]>>) -> Node<Vec<u8>> {
+        let left_count = left.key_count();
+        let right_count = right.key_count();
+
+        assert_eq!(left.node_type(), right.node_type());
+
+        let mut new = Node::empty(left.node_type(), left_count + right_count, PAGE_SIZE);
+
+        new.copy_entries(0, left, 0, left_count);
+        new.copy_entries(left_count, right, 0, right_count);
+
+        assert!(new.size() <= PAGE_SIZE);
+        new
+    }
+
+    pub fn page(&self) -> &Page {
+        assert!(self.size() <= PAGE_SIZE);
+
+        self.data[..PAGE_SIZE].try_into().unwrap()
+    }
+
+    fn empty(node_type: NodeType, key_count: usize, capacity: usize) -> Node<Vec<u8>> {
+        let mut new = Node { data: vec![0; capacity] };
+
+        new.set_type(node_type);
+        new.set_key_count(key_count);
+        new
+    }
+
+    fn copy_entries(&mut self, dst: usize, old: &Node<impl AsRef<[u8]>>, src: usize, n: usize) {
+        for i in 0..n {
+            self.set_entry(dst + i, old.ptr(src + i), old.key(src + i), old.val(src + i));
+        }
+    }
+
+    fn set_entry(&mut self, i: usize, ptr: u64, key: &[u8], val: &[u8]) {
+        self.set_ptr(i, ptr);
+        self.set_kv(i, key, val);
+    }
+
+    fn set_kv(&mut self, i: usize, key: &[u8], val: &[u8]) {
+        assert!(i < self.key_count());
+
+        let kv = self.kv_pos(i);
+        let key_start = kv + KV_SIZES_SIZE;
+        let val_start = key_start + key.len();
+        let next_offset = self.offset(i) + KV_SIZES_SIZE + key.len() + val.len();
+
+        set_u16(&mut self.data[kv + KV_KEY_LEN_POS..], to_u16(key.len()));
+        set_u16(&mut self.data[kv + KV_VAL_LEN_POS..], to_u16(val.len()));
+        self.data[key_start..val_start].copy_from_slice(key);
+        self.data[val_start..val_start + val.len()].copy_from_slice(val);
+
+        self.set_offset(i + 1, next_offset);
+    }
+
+    fn set_offset(&mut self, i: usize, offset: usize) {
+        let pos = self.offset_pos(i);
+
+        set_u16(&mut self.data[pos..], to_u16(offset));
+    }
+
+    fn set_ptr(&mut self, i: usize, page: u64) {
+        assert!(i < self.key_count());
+
+        set_u64(&mut self.data[HEADER_SIZE + POINTER_SIZE * i..], page);
+    }
+
+    fn set_type(&mut self, node_type: NodeType) {
+        set_u16(&mut self.data[TYPE_POS..], node_type as u16);
+    }
+
+    fn set_key_count(&mut self, count: usize) {
+        set_u16(&mut self.data[KEY_COUNT_POS..], to_u16(count));
+    }
 }
 
-pub fn set_offset(node: &mut [u8], i: u16, offset: u16) {
-    let pos = offset_pos(node, i);
-
-    set_u16(&mut node[pos..], offset);
-}
-
-fn offset_pos(node: &[u8], i: u16) -> usize {
-    assert!(1 <= i && i <= get_key_count(node));
-
-    HEADER_SIZE + POINTER_SIZE * usize::from(get_key_count(node)) + OFFSET_SIZE * usize::from(i - 1)
-}
-
-pub fn get_ptr(node: &[u8], i: u16) -> u64 {
-    assert!(i < get_key_count(node));
-
-    get_u64(&node[HEADER_SIZE + POINTER_SIZE * usize::from(i)..])
-}
-
-pub fn set_ptr(node: &mut [u8], i: u16, page: u64) {
-    assert!(i < get_key_count(node));
-
-    set_u64(&mut node[HEADER_SIZE + POINTER_SIZE * usize::from(i)..], page);
-}
-
-pub fn get_type(node: &[u8]) -> u16 {
-    get_u16(&node[TYPE_POS..])
-}
-
-pub fn set_type(node: &mut [u8], node_type: u16) {
-    set_u16(&mut node[TYPE_POS..], node_type);
-}
-
-pub fn get_key_count(node: &[u8]) -> u16 {
-    get_u16(&node[KEY_COUNT_POS..])
-}
-
-pub fn set_key_count(node: &mut [u8], count: u16) {
-    set_u16(&mut node[KEY_COUNT_POS..], count);
+fn to_u16(value: usize) -> u16 {
+    u16::try_from(value).expect("value fits in two bytes")
 }
 
 #[cfg(test)]
@@ -295,146 +355,122 @@ mod tests {
     #[test]
     fn copy_entries_should_do_nothing_for_zero_entries() {
         let old = build_old_node();
-        let mut new = vec![0; PAGE_SIZE];
+        let mut new = Node::empty(NodeType::Leaf, 0, PAGE_SIZE);
+        let before = new.data.clone();
 
-        copy_entries(&mut new, 0, &old, 0, 0);
+        new.copy_entries(0, &old, 0, 0);
 
-        assert_eq!(new, vec![0; PAGE_SIZE]);
+        assert_eq!(new.data, before);
     }
 
     #[test]
     fn copy_entries_should_copy_whole_node() {
         let old = build_old_node();
-        let mut new = vec![0; PAGE_SIZE];
+        let mut new = Node::empty(NodeType::Leaf, 3, PAGE_SIZE);
 
-        set_type(&mut new, LEAF);
-        set_key_count(&mut new, 3);
+        new.copy_entries(0, &old, 0, 3);
 
-        copy_entries(&mut new, 0, &old, 0, 3);
-
-        assert_eq!(get_size(&new), get_size(&old));
-        assert_eq!(new[..get_size(&old)], old[..get_size(&old)]);
+        assert_eq!(new.size(), old.size());
+        assert_eq!(new.data[..old.size()], old.data[..old.size()]);
     }
 
     #[test]
     fn copy_entries_should_append_after_existing_entries() {
         let old = build_old_node();
-        let mut new = vec![0; PAGE_SIZE];
+        let mut new = Node::empty(NodeType::Leaf, 3, PAGE_SIZE);
+        new.set_entry(0, 9, b"x", b"xxxx");
 
-        set_key_count(&mut new, 3);
-        set_entry(&mut new, 0, 9, b"x", b"xxxx");
+        new.copy_entries(1, &old, 1, 2);
 
-        copy_entries(&mut new, 1, &old, 1, 2);
-
-        assert_eq!(get_key(&new, 0), b"x");
-        assert_eq!(get_ptr(&new, 1), 2);
+        assert_eq!(new.key(0), b"x");
+        assert_eq!(new.ptr(1), 2);
         assert_entry(&new, 1, "b", "22");
-        assert_eq!(get_ptr(&new, 2), 3);
+        assert_eq!(new.ptr(2), 3);
         assert_entry(&new, 2, "c", "333");
     }
 
     #[test]
     fn find_position_should_return_start_for_empty_node() {
-        let mut node = vec![0; PAGE_SIZE];
+        let node = Node::empty(NodeType::Leaf, 0, PAGE_SIZE);
 
-        set_key_count(&mut node, 0);
-
-        assert_position(find_position(&node, b"a"), 0, false);
+        assert_eq!(node.find_position(b"a"), Err(0));
     }
 
     #[test]
     fn find_position_should_return_start_for_key_before_all() {
         let node = build_old_node();
 
-        assert_position(find_position(&node, b"0"), 0, false);
+        assert_eq!(node.find_position(b"0"), Err(0));
     }
 
     #[test]
     fn find_position_should_return_next_index_for_key_between_keys() {
         let node = build_old_node();
 
-        assert_position(find_position(&node, b"aa"), 1, false);
-        assert_position(find_position(&node, b"bb"), 2, false);
+        assert_eq!(node.find_position(b"aa"), Err(1));
+        assert_eq!(node.find_position(b"bb"), Err(2));
     }
 
     #[test]
     fn find_position_should_return_end_for_key_after_all() {
         let node = build_old_node();
 
-        assert_position(find_position(&node, b"d"), 3, false);
+        assert_eq!(node.find_position(b"d"), Err(3));
     }
 
     #[test]
     fn find_position_should_find_existing_keys() {
         let node = build_old_node();
 
-        assert_position(find_position(&node, b"a"), 0, true);
-        assert_position(find_position(&node, b"b"), 1, true);
-        assert_position(find_position(&node, b"c"), 2, true);
+        assert_eq!(node.find_position(b"a"), Ok(0));
+        assert_eq!(node.find_position(b"b"), Ok(1));
+        assert_eq!(node.find_position(b"c"), Ok(2));
     }
 
     #[test]
     fn find_position_should_compare_bytes_unsigned() {
-        let mut node = vec![0; PAGE_SIZE];
+        let node = Node::leaf(&[(&[0xFF], b"")]);
 
-        set_key_count(&mut node, 1);
-        set_kv(&mut node, 0, &[0xFF], b"");
-
-        assert_position(find_position(&node, &[0x01]), 0, false);
+        assert_eq!(node.find_position(&[0x01]), Err(0));
     }
 
     #[test]
-    fn get_key_should_point_into_node() {
-        let mut node = vec![0; PAGE_SIZE];
+    fn internal_should_store_children() {
+        let node = Node::internal(&[child(5, ""), child(9, "f")]);
 
-        set_key_count(&mut node, 1);
-        set_kv(&mut node, 0, b"ab", b"xyz");
-
-        assert_eq!(get_key(&node, 0).as_ptr(), node[18..].as_ptr());
+        assert_eq!(node.node_type(), NodeType::Internal);
+        assert_eq!(node.key_count(), 2);
+        assert_child(&node, 0, 5, "");
+        assert_child(&node, 1, 9, "f");
     }
 
     #[test]
-    fn get_offset_should_return_zero_for_first_entry() {
-        let mut node = vec![0; PAGE_SIZE];
+    fn key_should_point_into_node() {
+        let node = Node::leaf(&[(b"ab", b"xyz")]);
 
-        set_key_count(&mut node, 2);
-
-        assert_eq!(get_offset(&node, 0), 0);
+        assert_eq!(node.key(0).as_ptr(), node.data[18..].as_ptr());
     }
 
     #[test]
-    fn get_size_should_return_header_size_for_empty_node() {
-        let mut node = vec![0; PAGE_SIZE];
+    fn leaf_should_store_entries() {
+        let node = Node::leaf(&[(b"a", b"1"), (b"bb", b"22")]);
 
-        set_key_count(&mut node, 0);
-
-        assert_eq!(get_size(&node), HEADER_SIZE);
-    }
-
-    #[test]
-    fn get_size_should_count_header_ptrs_offsets_and_entries() {
-        let mut node = vec![0; PAGE_SIZE];
-
-        set_key_count(&mut node, 2);
-
-        set_entry(&mut node, 0, 0, b"a", b"1");
-        set_entry(&mut node, 1, 0, b"bb", b"22");
-
-        assert_eq!(
-            get_size(&node),
-            HEADER_SIZE + 2 * (POINTER_SIZE + OFFSET_SIZE) + (KV_SIZES_SIZE + 1 + 1) + (KV_SIZES_SIZE + 2 + 2)
-        );
+        assert_eq!(node.node_type(), NodeType::Leaf);
+        assert_eq!(node.key_count(), 2);
+        assert_eq!(node.ptr(0), 0);
+        assert_eq!(node.ptr(1), 0);
+        assert_entry(&node, 0, "a", "1");
+        assert_entry(&node, 1, "bb", "22");
     }
 
     #[test]
     fn leaf_insert_should_insert_at_start() {
         let old = build_old_node();
-        let mut new = vec![0; 2 * PAGE_SIZE];
 
-        leaf_insert(&mut new, &old, 0, b"0", b"new");
+        let new = Node::leaf_insert(&old, 0, b"0", b"new");
 
-        assert_eq!(get_type(&new), LEAF);
-        assert_eq!(get_key_count(&new), 4);
+        assert_eq!(new.node_type(), NodeType::Leaf);
+        assert_eq!(new.key_count(), 4);
         assert_entry(&new, 0, "0", "new");
         assert_entry(&new, 1, "a", "1");
         assert_entry(&new, 2, "b", "22");
@@ -444,11 +480,10 @@ mod tests {
     #[test]
     fn leaf_insert_should_insert_in_middle() {
         let old = build_old_node();
-        let mut new = vec![0; 2 * PAGE_SIZE];
 
-        leaf_insert(&mut new, &old, 2, b"bb", b"new");
+        let new = Node::leaf_insert(&old, 2, b"bb", b"new");
 
-        assert_eq!(get_key_count(&new), 4);
+        assert_eq!(new.key_count(), 4);
         assert_entry(&new, 0, "a", "1");
         assert_entry(&new, 1, "b", "22");
         assert_entry(&new, 2, "bb", "new");
@@ -458,11 +493,10 @@ mod tests {
     #[test]
     fn leaf_insert_should_insert_at_end() {
         let old = build_old_node();
-        let mut new = vec![0; 2 * PAGE_SIZE];
 
-        leaf_insert(&mut new, &old, 3, b"d", b"new");
+        let new = Node::leaf_insert(&old, 3, b"d", b"new");
 
-        assert_eq!(get_key_count(&new), 4);
+        assert_eq!(new.key_count(), 4);
         assert_entry(&new, 0, "a", "1");
         assert_entry(&new, 1, "b", "22");
         assert_entry(&new, 2, "c", "333");
@@ -472,12 +506,11 @@ mod tests {
     #[test]
     fn leaf_remove_should_remove_first_entry() {
         let old = build_old_node();
-        let mut new = vec![0; PAGE_SIZE];
 
-        leaf_remove(&mut new, &old, 0);
+        let new = Node::leaf_remove(&old, 0);
 
-        assert_eq!(get_type(&new), LEAF);
-        assert_eq!(get_key_count(&new), 2);
+        assert_eq!(new.node_type(), NodeType::Leaf);
+        assert_eq!(new.key_count(), 2);
         assert_entry(&new, 0, "b", "22");
         assert_entry(&new, 1, "c", "333");
     }
@@ -485,12 +518,11 @@ mod tests {
     #[test]
     fn leaf_remove_should_remove_middle_entry() {
         let old = build_old_node();
-        let mut new = vec![0; PAGE_SIZE];
 
-        leaf_remove(&mut new, &old, 1);
+        let new = Node::leaf_remove(&old, 1);
 
-        assert_eq!(get_type(&new), LEAF);
-        assert_eq!(get_key_count(&new), 2);
+        assert_eq!(new.node_type(), NodeType::Leaf);
+        assert_eq!(new.key_count(), 2);
         assert_entry(&new, 0, "a", "1");
         assert_entry(&new, 1, "c", "333");
     }
@@ -498,12 +530,11 @@ mod tests {
     #[test]
     fn leaf_remove_should_remove_last_entry() {
         let old = build_old_node();
-        let mut new = vec![0; PAGE_SIZE];
 
-        leaf_remove(&mut new, &old, 2);
+        let new = Node::leaf_remove(&old, 2);
 
-        assert_eq!(get_type(&new), LEAF);
-        assert_eq!(get_key_count(&new), 2);
+        assert_eq!(new.node_type(), NodeType::Leaf);
+        assert_eq!(new.key_count(), 2);
         assert_entry(&new, 0, "a", "1");
         assert_entry(&new, 1, "b", "22");
     }
@@ -511,12 +542,11 @@ mod tests {
     #[test]
     fn leaf_update_should_replace_value() {
         let old = build_old_node();
-        let mut new = vec![0; 2 * PAGE_SIZE];
 
-        leaf_update(&mut new, &old, 1, b"b", b"updated");
+        let new = Node::leaf_update(&old, 1, b"b", b"updated");
 
-        assert_eq!(get_type(&new), LEAF);
-        assert_eq!(get_key_count(&new), 3);
+        assert_eq!(new.node_type(), NodeType::Leaf);
+        assert_eq!(new.key_count(), 3);
         assert_entry(&new, 0, "a", "1");
         assert_entry(&new, 1, "b", "updated");
         assert_entry(&new, 2, "c", "333");
@@ -524,23 +554,13 @@ mod tests {
 
     #[test]
     fn merge_should_merge_leaves() {
-        let mut left = vec![0; PAGE_SIZE];
-        let mut right = vec![0; PAGE_SIZE];
-        let mut new = vec![0; PAGE_SIZE];
+        let left = Node::leaf(&[(b"a", b"1"), (b"b", b"22")]);
+        let right = Node::leaf(&[(b"c", b"333")]);
 
-        set_type(&mut left, LEAF);
-        set_key_count(&mut left, 2);
-        set_entry(&mut left, 0, 0, b"a", b"1");
-        set_entry(&mut left, 1, 0, b"b", b"22");
+        let new = Node::merge(&left, &right);
 
-        set_type(&mut right, LEAF);
-        set_key_count(&mut right, 1);
-        set_entry(&mut right, 0, 0, b"c", b"333");
-
-        merge(&mut new, &left, &right);
-
-        assert_eq!(get_type(&new), LEAF);
-        assert_eq!(get_key_count(&new), 3);
+        assert_eq!(new.node_type(), NodeType::Leaf);
+        assert_eq!(new.key_count(), 3);
         assert_entry(&new, 0, "a", "1");
         assert_entry(&new, 1, "b", "22");
         assert_entry(&new, 2, "c", "333");
@@ -548,37 +568,42 @@ mod tests {
 
     #[test]
     fn merge_should_merge_internal_nodes() {
-        let mut left = vec![0; PAGE_SIZE];
-        let mut right = vec![0; PAGE_SIZE];
-        let mut new = vec![0; PAGE_SIZE];
+        let left = Node::internal(&[child(5, ""), child(9, "f")]);
+        let right = Node::internal(&[child(2, "p")]);
 
-        set_type(&mut left, INTERNAL);
-        set_key_count(&mut left, 2);
-        set_entry(&mut left, 0, 5, b"", b"");
-        set_entry(&mut left, 1, 9, b"f", b"");
+        let new = Node::merge(&left, &right);
 
-        set_type(&mut right, INTERNAL);
-        set_key_count(&mut right, 1);
-        set_entry(&mut right, 0, 2, b"p", b"");
-
-        merge(&mut new, &left, &right);
-
-        assert_eq!(get_type(&new), INTERNAL);
-        assert_eq!(get_key_count(&new), 3);
+        assert_eq!(new.node_type(), NodeType::Internal);
+        assert_eq!(new.key_count(), 3);
         assert_child(&new, 0, 5, "");
         assert_child(&new, 1, 9, "f");
         assert_child(&new, 2, 2, "p");
     }
 
     #[test]
+    fn offset_should_return_zero_for_first_entry() {
+        let node = Node::empty(NodeType::Leaf, 2, PAGE_SIZE);
+
+        assert_eq!(node.offset(0), 0);
+    }
+
+    #[test]
+    fn page_should_hold_node_bytes() {
+        let node = build_old_node();
+
+        let page = node.page();
+
+        assert_eq!(page[..node.size()], node.data[..node.size()]);
+    }
+
+    #[test]
     fn replace_children_should_replace_child_with_one() {
         let old = build_internal_node();
-        let mut new = vec![0; 2 * PAGE_SIZE];
 
-        replace_children(&mut new, &old, 1, 1, &[child(12, "f")]);
+        let new = Node::replace_children(&old, 1, 1, &[child(12, "f")]);
 
-        assert_eq!(get_type(&new), INTERNAL);
-        assert_eq!(get_key_count(&new), 3);
+        assert_eq!(new.node_type(), NodeType::Internal);
+        assert_eq!(new.key_count(), 3);
         assert_child(&new, 0, 5, "");
         assert_child(&new, 1, 12, "f");
         assert_child(&new, 2, 2, "p");
@@ -587,11 +612,10 @@ mod tests {
     #[test]
     fn replace_children_should_replace_child_with_two() {
         let old = build_internal_node();
-        let mut new = vec![0; 2 * PAGE_SIZE];
 
-        replace_children(&mut new, &old, 1, 1, &[child(12, "f"), child(13, "k")]);
+        let new = Node::replace_children(&old, 1, 1, &[child(12, "f"), child(13, "k")]);
 
-        assert_eq!(get_key_count(&new), 4);
+        assert_eq!(new.key_count(), 4);
         assert_child(&new, 0, 5, "");
         assert_child(&new, 1, 12, "f");
         assert_child(&new, 2, 13, "k");
@@ -601,11 +625,10 @@ mod tests {
     #[test]
     fn replace_children_should_replace_child_with_three() {
         let old = build_internal_node();
-        let mut new = vec![0; 2 * PAGE_SIZE];
 
-        replace_children(&mut new, &old, 1, 1, &[child(12, "f"), child(13, "h"), child(14, "k")]);
+        let new = Node::replace_children(&old, 1, 1, &[child(12, "f"), child(13, "h"), child(14, "k")]);
 
-        assert_eq!(get_key_count(&new), 5);
+        assert_eq!(new.key_count(), 5);
         assert_child(&new, 0, 5, "");
         assert_child(&new, 1, 12, "f");
         assert_child(&new, 2, 13, "h");
@@ -616,11 +639,10 @@ mod tests {
     #[test]
     fn replace_children_should_replace_first_child() {
         let old = build_internal_node();
-        let mut new = vec![0; 2 * PAGE_SIZE];
 
-        replace_children(&mut new, &old, 0, 1, &[child(20, ""), child(21, "c")]);
+        let new = Node::replace_children(&old, 0, 1, &[child(20, ""), child(21, "c")]);
 
-        assert_eq!(get_key_count(&new), 4);
+        assert_eq!(new.key_count(), 4);
         assert_child(&new, 0, 20, "");
         assert_child(&new, 1, 21, "c");
         assert_child(&new, 2, 9, "f");
@@ -630,11 +652,10 @@ mod tests {
     #[test]
     fn replace_children_should_replace_last_child() {
         let old = build_internal_node();
-        let mut new = vec![0; 2 * PAGE_SIZE];
 
-        replace_children(&mut new, &old, 2, 1, &[child(30, "p"), child(31, "t")]);
+        let new = Node::replace_children(&old, 2, 1, &[child(30, "p"), child(31, "t")]);
 
-        assert_eq!(get_key_count(&new), 4);
+        assert_eq!(new.key_count(), 4);
         assert_child(&new, 0, 5, "");
         assert_child(&new, 1, 9, "f");
         assert_child(&new, 2, 30, "p");
@@ -644,12 +665,11 @@ mod tests {
     #[test]
     fn replace_children_should_replace_first_two_children_with_one() {
         let old = build_internal_node();
-        let mut new = vec![0; PAGE_SIZE];
 
-        replace_children(&mut new, &old, 0, 2, &[child(40, "")]);
+        let new = Node::replace_children(&old, 0, 2, &[child(40, "")]);
 
-        assert_eq!(get_type(&new), INTERNAL);
-        assert_eq!(get_key_count(&new), 2);
+        assert_eq!(new.node_type(), NodeType::Internal);
+        assert_eq!(new.key_count(), 2);
         assert_child(&new, 0, 40, "");
         assert_child(&new, 1, 2, "p");
     }
@@ -657,106 +677,91 @@ mod tests {
     #[test]
     fn replace_children_should_replace_last_two_children_with_one() {
         let old = build_internal_node();
-        let mut new = vec![0; PAGE_SIZE];
 
-        replace_children(&mut new, &old, 1, 2, &[child(40, "f")]);
+        let new = Node::replace_children(&old, 1, 2, &[child(40, "f")]);
 
-        assert_eq!(get_type(&new), INTERNAL);
-        assert_eq!(get_key_count(&new), 2);
+        assert_eq!(new.node_type(), NodeType::Internal);
+        assert_eq!(new.key_count(), 2);
         assert_child(&new, 0, 5, "");
         assert_child(&new, 1, 40, "f");
     }
 
     #[test]
     fn set_entry_should_store_leaf_entries() {
-        let mut node = vec![0; PAGE_SIZE];
+        let mut node = Node::empty(NodeType::Leaf, 2, PAGE_SIZE);
 
-        set_type(&mut node, LEAF);
-        set_key_count(&mut node, 2);
+        node.set_entry(0, 0, b"a", b"1");
+        node.set_entry(1, 0, b"bb", b"22");
 
-        set_entry(&mut node, 0, 0, b"a", b"1");
-        set_entry(&mut node, 1, 0, b"bb", b"22");
-
-        assert_eq!(get_ptr(&node, 0), 0);
-        assert_eq!(get_ptr(&node, 1), 0);
+        assert_eq!(node.ptr(0), 0);
+        assert_eq!(node.ptr(1), 0);
         assert_entry(&node, 0, "a", "1");
         assert_entry(&node, 1, "bb", "22");
     }
 
     #[test]
     fn set_entry_should_store_internal_entries() {
-        let mut node = vec![0; PAGE_SIZE];
+        let mut node = Node::empty(NodeType::Internal, 2, PAGE_SIZE);
 
-        set_type(&mut node, INTERNAL);
-        set_key_count(&mut node, 2);
-
-        set_entry(&mut node, 0, 5, b"", b"");
-        set_entry(&mut node, 1, 9, b"f", b"");
+        node.set_entry(0, 5, b"", b"");
+        node.set_entry(1, 9, b"f", b"");
 
         assert_child(&node, 0, 5, "");
         assert_child(&node, 1, 9, "f");
     }
 
     #[test]
-    fn set_key_count_should_be_read_by_get_key_count() {
-        let mut node = vec![0; PAGE_SIZE];
+    fn set_key_count_should_be_read_by_key_count() {
+        let mut node = Node::empty(NodeType::Leaf, 0, PAGE_SIZE);
 
-        set_key_count(&mut node, 0x0102);
+        node.set_key_count(0x0102);
 
-        assert_eq!(get_key_count(&node), 0x0102);
+        assert_eq!(node.key_count(), 0x0102);
     }
 
     #[test]
     fn set_key_count_should_write_little_endian_after_type() {
-        let mut node = vec![0; PAGE_SIZE];
+        let mut node = Node::empty(NodeType::Leaf, 0, PAGE_SIZE);
 
-        set_key_count(&mut node, 0x0102);
+        node.set_key_count(0x0102);
 
-        assert_eq!(node[2], 0x02);
-        assert_eq!(node[3], 0x01);
+        assert_eq!(node.data[2], 0x02);
+        assert_eq!(node.data[3], 0x01);
     }
 
     #[test]
     fn set_key_count_should_keep_type() {
-        let mut node = vec![0; PAGE_SIZE];
+        let mut node = Node::empty(NodeType::Internal, 0, PAGE_SIZE);
 
-        set_type(&mut node, INTERNAL);
+        node.set_key_count(7);
 
-        set_key_count(&mut node, 7);
-
-        assert_eq!(get_type(&node), INTERNAL);
+        assert_eq!(node.node_type(), NodeType::Internal);
     }
 
     #[test]
-    fn set_kv_should_be_read_by_get_key_and_get_val() {
-        let mut node = vec![0; PAGE_SIZE];
+    fn set_kv_should_be_read_by_key_and_val() {
+        let mut node = Node::empty(NodeType::Leaf, 1, PAGE_SIZE);
 
-        set_key_count(&mut node, 1);
-
-        set_kv(&mut node, 0, b"k1", b"hello");
+        node.set_kv(0, b"k1", b"hello");
 
         assert_entry(&node, 0, "k1", "hello");
     }
 
     #[test]
     fn set_kv_should_store_empty_value() {
-        let mut node = vec![0; PAGE_SIZE];
+        let mut node = Node::empty(NodeType::Leaf, 1, PAGE_SIZE);
 
-        set_key_count(&mut node, 1);
-
-        set_kv(&mut node, 0, b"k", b"");
+        node.set_kv(0, b"k", b"");
 
         assert_entry(&node, 0, "k", "");
     }
 
     #[test]
     fn set_kv_should_store_entries_in_sequence() {
-        let mut node = vec![0; PAGE_SIZE];
+        let mut node = Node::empty(NodeType::Leaf, 2, PAGE_SIZE);
 
-        set_key_count(&mut node, 2);
-
-        set_kv(&mut node, 0, b"a", b"1");
-        set_kv(&mut node, 1, b"bb", b"22");
+        node.set_kv(0, b"a", b"1");
+        node.set_kv(1, b"bb", b"22");
 
         assert_entry(&node, 0, "a", "1");
         assert_entry(&node, 1, "bb", "22");
@@ -764,271 +769,240 @@ mod tests {
 
     #[test]
     fn set_kv_should_set_next_offset() {
-        let mut node = vec![0; PAGE_SIZE];
+        let mut node = Node::empty(NodeType::Leaf, 2, PAGE_SIZE);
 
-        set_key_count(&mut node, 2);
+        node.set_kv(0, b"a", b"1");
+        node.set_kv(1, b"bb", b"22");
 
-        set_kv(&mut node, 0, b"a", b"1");
-        set_kv(&mut node, 1, b"bb", b"22");
-
-        assert_eq!(get_offset(&node, 1), 4 + 1 + 1);
-        assert_eq!(get_offset(&node, 2), 6 + 4 + 2 + 2);
+        assert_eq!(node.offset(1), 4 + 1 + 1);
+        assert_eq!(node.offset(2), 6 + 4 + 2 + 2);
     }
 
     #[test]
     fn set_kv_should_write_sizes_before_data() {
-        let mut node = vec![0; PAGE_SIZE];
+        let mut node = Node::empty(NodeType::Leaf, 1, PAGE_SIZE);
 
-        set_key_count(&mut node, 1);
+        node.set_kv(0, b"ab", b"xyz");
 
-        set_kv(&mut node, 0, b"ab", b"xyz");
-
-        assert_eq!(node[14], 2);
-        assert_eq!(node[16], 3);
+        assert_eq!(node.data[14], 2);
+        assert_eq!(node.data[16], 3);
     }
 
     #[test]
     fn set_kv_should_write_key_then_value() {
-        let mut node = vec![0; PAGE_SIZE];
+        let mut node = Node::empty(NodeType::Leaf, 1, PAGE_SIZE);
 
-        set_key_count(&mut node, 1);
+        node.set_kv(0, b"ab", b"xyz");
 
-        set_kv(&mut node, 0, b"ab", b"xyz");
-
-        assert_eq!(&node[18..23], b"abxyz");
+        assert_eq!(&node.data[18..23], b"abxyz");
     }
 
     #[test]
-    fn set_offset_should_be_read_by_get_offset() {
-        let mut node = vec![0; PAGE_SIZE];
+    fn set_offset_should_be_read_by_offset() {
+        let mut node = Node::empty(NodeType::Leaf, 2, PAGE_SIZE);
 
-        set_key_count(&mut node, 2);
+        node.set_offset(1, 12);
+        node.set_offset(2, 30);
 
-        set_offset(&mut node, 1, 12);
-        set_offset(&mut node, 2, 30);
-
-        assert_eq!(get_offset(&node, 1), 12);
-        assert_eq!(get_offset(&node, 2), 30);
+        assert_eq!(node.offset(1), 12);
+        assert_eq!(node.offset(2), 30);
     }
 
     #[test]
     fn set_offset_should_write_after_ptrs() {
-        let mut node = vec![0; PAGE_SIZE];
+        let mut node = Node::empty(NodeType::Leaf, 2, PAGE_SIZE);
 
-        set_key_count(&mut node, 2);
+        node.set_offset(1, 0x11);
+        node.set_offset(2, 0x22);
 
-        set_offset(&mut node, 1, 0x11);
-        set_offset(&mut node, 2, 0x22);
-
-        assert_eq!(node[20], 0x11);
-        assert_eq!(node[22], 0x22);
+        assert_eq!(node.data[20], 0x11);
+        assert_eq!(node.data[22], 0x22);
     }
 
     #[test]
     fn set_offset_should_keep_ptrs() {
-        let mut node = vec![0; PAGE_SIZE];
+        let mut node = Node::empty(NodeType::Leaf, 2, PAGE_SIZE);
+        node.set_ptr(0, u64::MAX);
+        node.set_ptr(1, u64::MAX);
 
-        set_key_count(&mut node, 2);
-        set_ptr(&mut node, 0, u64::MAX);
-        set_ptr(&mut node, 1, u64::MAX);
+        node.set_offset(1, usize::from(u16::MAX));
+        node.set_offset(2, usize::from(u16::MAX));
 
-        set_offset(&mut node, 1, u16::MAX);
-        set_offset(&mut node, 2, u16::MAX);
-
-        assert_eq!(get_ptr(&node, 0), u64::MAX);
-        assert_eq!(get_ptr(&node, 1), u64::MAX);
+        assert_eq!(node.ptr(0), u64::MAX);
+        assert_eq!(node.ptr(1), u64::MAX);
     }
 
     #[test]
-    fn set_ptr_should_be_read_by_get_ptr() {
-        let mut node = vec![0; PAGE_SIZE];
+    fn set_ptr_should_be_read_by_ptr() {
+        let mut node = Node::empty(NodeType::Internal, 3, PAGE_SIZE);
 
-        set_key_count(&mut node, 3);
+        node.set_ptr(0, 5);
+        node.set_ptr(2, 0x0102030405060708);
 
-        set_ptr(&mut node, 0, 5);
-        set_ptr(&mut node, 2, 0x0102030405060708);
-
-        assert_eq!(get_ptr(&node, 0), 5);
-        assert_eq!(get_ptr(&node, 2), 0x0102030405060708);
+        assert_eq!(node.ptr(0), 5);
+        assert_eq!(node.ptr(2), 0x0102030405060708);
     }
 
     #[test]
     fn set_ptr_should_keep_other_ptrs() {
-        let mut node = vec![0; PAGE_SIZE];
+        let mut node = Node::empty(NodeType::Internal, 3, PAGE_SIZE);
 
-        set_key_count(&mut node, 3);
+        node.set_ptr(0, 5);
+        node.set_ptr(2, 0x0102030405060708);
 
-        set_ptr(&mut node, 0, 5);
-        set_ptr(&mut node, 2, 0x0102030405060708);
-
-        assert_eq!(get_ptr(&node, 1), 0);
+        assert_eq!(node.ptr(1), 0);
     }
 
     #[test]
     fn set_ptr_should_write_after_header() {
-        let mut node = vec![0; PAGE_SIZE];
+        let mut node = Node::empty(NodeType::Internal, 2, PAGE_SIZE);
 
-        set_key_count(&mut node, 2);
+        node.set_ptr(0, 0x11);
+        node.set_ptr(1, 0x22);
 
-        set_ptr(&mut node, 0, 0x11);
-        set_ptr(&mut node, 1, 0x22);
-
-        assert_eq!(node[4], 0x11);
-        assert_eq!(node[12], 0x22);
+        assert_eq!(node.data[4], 0x11);
+        assert_eq!(node.data[12], 0x22);
     }
 
     #[test]
     fn set_ptr_should_keep_header() {
-        let mut node = vec![0; PAGE_SIZE];
+        let mut node = Node::empty(NodeType::Internal, 1, PAGE_SIZE);
 
-        set_type(&mut node, INTERNAL);
-        set_key_count(&mut node, 1);
+        node.set_ptr(0, u64::MAX);
 
-        set_ptr(&mut node, 0, u64::MAX);
-
-        assert_eq!(get_type(&node), INTERNAL);
-        assert_eq!(get_key_count(&node), 1);
+        assert_eq!(node.node_type(), NodeType::Internal);
+        assert_eq!(node.key_count(), 1);
     }
 
     #[test]
-    fn set_type_should_be_read_by_get_type() {
-        let mut node = vec![0; PAGE_SIZE];
+    fn set_type_should_be_read_by_node_type() {
+        let mut node = Node::empty(NodeType::Internal, 0, PAGE_SIZE);
 
-        set_type(&mut node, LEAF);
+        node.set_type(NodeType::Leaf);
 
-        assert_eq!(get_type(&node), LEAF);
+        assert_eq!(node.node_type(), NodeType::Leaf);
     }
 
     #[test]
     fn set_type_should_write_little_endian_at_start() {
-        let mut node = vec![0; PAGE_SIZE];
+        let mut node = Node::empty(NodeType::Internal, 0, PAGE_SIZE);
 
-        set_type(&mut node, LEAF);
+        node.set_type(NodeType::Leaf);
 
-        assert_eq!(node[0], LEAF as u8);
-        assert_eq!(node[1], 0);
+        assert_eq!(node.data[0], NodeType::Leaf as u8);
+        assert_eq!(node.data[1], 0);
+    }
+
+    #[test]
+    fn size_should_return_header_size_for_empty_node() {
+        let node = Node::empty(NodeType::Leaf, 0, PAGE_SIZE);
+
+        assert_eq!(node.size(), HEADER_SIZE);
+    }
+
+    #[test]
+    fn size_should_count_header_ptrs_offsets_and_entries() {
+        let node = Node::leaf(&[(b"a", b"1"), (b"bb", b"22")]);
+
+        assert_eq!(
+            node.size(),
+            HEADER_SIZE + 2 * (POINTER_SIZE + OFFSET_SIZE) + (KV_SIZES_SIZE + 1 + 1) + (KV_SIZES_SIZE + 2 + 2)
+        );
     }
 
     #[test]
     fn split_should_return_one_node_when_it_fits() {
-        let mut old = vec![0; 2 * PAGE_SIZE];
+        let old = build_old_node();
 
-        old[..PAGE_SIZE].copy_from_slice(&build_old_node());
+        let pieces = old.split();
 
-        let out = split(&old);
-
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0][..get_size(&old)], old[..get_size(&old)]);
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(pieces[0].data[..old.size()], old.data[..old.size()]);
     }
 
     #[test]
     fn split_should_split_in_two() {
-        let mut old = vec![0; 2 * PAGE_SIZE];
+        let old = oversized_leaf(&[(b"a", 1500), (b"b", 1500), (b"c", 1500)]);
 
-        set_type(&mut old, LEAF);
-        set_key_count(&mut old, 3);
-        set_entry(&mut old, 0, 0, b"a", val_of_size(1500));
-        set_entry(&mut old, 1, 0, b"b", val_of_size(1500));
-        set_entry(&mut old, 2, 0, b"c", val_of_size(1500));
+        let pieces = old.split();
 
-        let out = split(&old);
-
-        assert_eq!(out.len(), 2);
-        assert_fits_in_page(&out[0]);
-        assert_fits_in_page(&out[1]);
-        assert_eq!(get_type(&out[0]), LEAF);
-        assert_eq!(get_type(&out[1]), LEAF);
-        assert_eq!(get_key_count(&out[0]) + get_key_count(&out[1]), 3);
-        assert_eq!(get_key(&out[0], 0), b"a");
-        assert_eq!(get_key(&out[1], get_key_count(&out[1]) - 1), b"c");
+        assert_eq!(pieces.len(), 2);
+        assert_fits_in_page(&pieces[0]);
+        assert_fits_in_page(&pieces[1]);
+        assert_eq!(pieces[0].node_type(), NodeType::Leaf);
+        assert_eq!(pieces[1].node_type(), NodeType::Leaf);
+        assert_eq!(pieces[0].key_count() + pieces[1].key_count(), 3);
+        assert_eq!(pieces[0].key(0), b"a");
+        assert_eq!(pieces[1].key(pieces[1].key_count() - 1), b"c");
     }
 
     #[test]
     fn split_should_split_in_three() {
-        let mut old = vec![0; 2 * PAGE_SIZE];
+        let old = oversized_leaf(&[(b"a", 3000), (b"b", 3000), (b"c", 2000)]);
 
-        set_type(&mut old, LEAF);
-        set_key_count(&mut old, 3);
-        set_entry(&mut old, 0, 0, b"a", val_of_size(3000));
-        set_entry(&mut old, 1, 0, b"b", val_of_size(3000));
-        set_entry(&mut old, 2, 0, b"c", val_of_size(2000));
+        let pieces = old.split();
 
-        let out = split(&old);
-
-        assert_eq!(out.len(), 3);
-        assert_fits_in_page(&out[0]);
-        assert_fits_in_page(&out[1]);
-        assert_fits_in_page(&out[2]);
-        assert_eq!(get_key(&out[0], 0), b"a");
-        assert_eq!(get_key(&out[1], 0), b"b");
-        assert_eq!(get_key(&out[2], 0), b"c");
+        assert_eq!(pieces.len(), 3);
+        assert_fits_in_page(&pieces[0]);
+        assert_fits_in_page(&pieces[1]);
+        assert_fits_in_page(&pieces[2]);
+        assert_eq!(pieces[0].key(0), b"a");
+        assert_eq!(pieces[1].key(0), b"b");
+        assert_eq!(pieces[2].key(0), b"c");
     }
 
     #[test]
     fn split_should_keep_heavy_left_half_alone() {
-        let mut old = vec![0; 2 * PAGE_SIZE];
+        let old = oversized_leaf(&[(b"a", 3000), (b"b", 3000), (b"c", 1), (b"d", 1)]);
 
-        set_type(&mut old, LEAF);
-        set_key_count(&mut old, 4);
-        set_entry(&mut old, 0, 0, b"a", val_of_size(3000));
-        set_entry(&mut old, 1, 0, b"b", val_of_size(3000));
-        set_entry(&mut old, 2, 0, b"c", val_of_size(1));
-        set_entry(&mut old, 3, 0, b"d", val_of_size(1));
+        let pieces = old.split();
 
-        let out = split(&old);
-
-        assert_eq!(out.len(), 2);
-        assert_eq!(get_key_count(&out[0]), 1);
-        assert_eq!(get_key_count(&out[1]), 3);
-        assert_eq!(get_key(&out[1], 0), b"b");
+        assert_eq!(pieces.len(), 2);
+        assert_eq!(pieces[0].key_count(), 1);
+        assert_eq!(pieces[1].key_count(), 3);
+        assert_eq!(pieces[1].key(0), b"b");
     }
 
-    fn build_old_node() -> Vec<u8> {
-        let mut old = vec![0; PAGE_SIZE];
+    fn build_old_node() -> Node<Vec<u8>> {
+        let mut old = Node::empty(NodeType::Leaf, 3, PAGE_SIZE);
 
-        set_type(&mut old, LEAF);
-        set_key_count(&mut old, 3);
-
-        set_entry(&mut old, 0, 1, b"a", b"1");
-        set_entry(&mut old, 1, 2, b"b", b"22");
-        set_entry(&mut old, 2, 3, b"c", b"333");
+        old.set_entry(0, 1, b"a", b"1");
+        old.set_entry(1, 2, b"b", b"22");
+        old.set_entry(2, 3, b"c", b"333");
 
         old
     }
 
-    fn build_internal_node() -> Vec<u8> {
-        let mut node = vec![0; PAGE_SIZE];
+    fn build_internal_node() -> Node<Vec<u8>> {
+        Node::internal(&[child(5, ""), child(9, "f"), child(2, "p")])
+    }
 
-        set_type(&mut node, INTERNAL);
-        set_key_count(&mut node, 3);
+    fn oversized_leaf(entries: &[(&[u8], usize)]) -> Node<Vec<u8>> {
+        let mut node = Node::empty(NodeType::Leaf, entries.len(), 2 * PAGE_SIZE);
 
-        set_entry(&mut node, 0, 5, b"", b"");
-        set_entry(&mut node, 1, 9, b"f", b"");
-        set_entry(&mut node, 2, 2, b"p", b"");
+        for (i, (key, val_len)) in entries.iter().enumerate() {
+            node.set_entry(i, 0, key, val_of_size(*val_len));
+        }
 
         node
     }
 
-    fn child(id: u64, key: &str) -> ChildRef {
-        ChildRef { id, key: key.as_bytes().to_vec() }
+    fn child(id: u64, key: &str) -> ChildRef<'_> {
+        ChildRef { id, key: key.as_bytes() }
     }
 
-    fn assert_entry(node: &[u8], i: u16, key: &str, val: &str) {
-        assert_eq!(get_key(node, i), key.as_bytes());
-        assert_eq!(get_val(node, i), val.as_bytes());
+    fn assert_entry(node: &Node<impl AsRef<[u8]>>, i: usize, key: &str, val: &str) {
+        assert_eq!(node.key(i), key.as_bytes());
+        assert_eq!(node.val(i), val.as_bytes());
     }
 
-    fn assert_child(node: &[u8], i: u16, id: u64, key: &str) {
-        assert_eq!(get_ptr(node, i), id);
-        assert_eq!(get_key(node, i), key.as_bytes());
-        assert!(get_val(node, i).is_empty());
+    fn assert_child(node: &Node<impl AsRef<[u8]>>, i: usize, id: u64, key: &str) {
+        assert_eq!(node.ptr(i), id);
+        assert_eq!(node.key(i), key.as_bytes());
+        assert!(node.val(i).is_empty());
     }
 
-    fn assert_position(position: Position, index: u16, found: bool) {
-        assert_eq!(position, Position { index, found });
-    }
-
-    fn assert_fits_in_page(node: &[u8]) {
-        assert!(get_size(node) <= PAGE_SIZE);
+    fn assert_fits_in_page(node: &Node<impl AsRef<[u8]>>) {
+        assert!(node.size() <= PAGE_SIZE);
     }
 }

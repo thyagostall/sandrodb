@@ -4,8 +4,8 @@ use std::os::unix::fs::FileExt;
 
 use memmap2::{Mmap, MmapOptions};
 
-use super::{Pager, assert_fits_in_page, assert_valid_id};
-use crate::node::PAGE_SIZE;
+use super::{Pager, assert_valid_id};
+use crate::node::{PAGE_SIZE, Page};
 
 pub const FIRST_CHUNK_SIZE: u64 = 64 << 20;
 
@@ -26,7 +26,7 @@ pub struct FilePager {
 
 struct PendingPage {
     id: u64,
-    page: Vec<u8>,
+    page: Box<Page>,
 }
 
 impl FilePager {
@@ -46,7 +46,7 @@ impl FilePager {
         self.extend_mapping((self.flushed + self.appended) * PAGE_SIZE as u64)?;
 
         for pending in &self.pending {
-            self.file.write_all_at(&pending.page, pending.id * PAGE_SIZE as u64)?;
+            self.file.write_all_at(pending.page.as_slice(), pending.id * PAGE_SIZE as u64)?;
         }
 
         self.flushed += self.appended;
@@ -90,7 +90,7 @@ impl FilePager {
 }
 
 impl Pager for FilePager {
-    fn get(&self, id: u64) -> &[u8] {
+    fn get(&self, id: u64) -> &Page {
         assert_valid_id(id);
 
         if let Some(index) = self.find_pending(id) {
@@ -106,7 +106,7 @@ impl Pager for FilePager {
             if id < end {
                 let offset = ((id - start) * PAGE_SIZE as u64) as usize;
 
-                return &chunk[offset..offset + PAGE_SIZE];
+                return chunk[offset..offset + PAGE_SIZE].try_into().unwrap();
             }
 
             start = end;
@@ -115,23 +115,21 @@ impl Pager for FilePager {
         panic!("page is not mapped");
     }
 
-    fn store(&mut self, page: &[u8]) -> u64 {
-        assert_fits_in_page(page);
-
+    fn store(&mut self, page: &Page) -> u64 {
         let id = self.flushed + self.appended;
         self.appended += 1;
 
-        self.pending.push(PendingPage { id, page: page[..PAGE_SIZE].to_vec() });
+        self.pending.push(PendingPage { id, page: Box::new(*page) });
         id
     }
 
-    fn get_mut(&mut self, id: u64) -> &mut [u8] {
+    fn get_mut(&mut self, id: u64) -> &mut Page {
         assert_valid_id(id);
 
         let index = match self.find_pending(id) {
             Some(index) => index,
             None => {
-                let page = self.get(id).to_vec();
+                let page = Box::new(*self.get(id));
 
                 self.pending.push(PendingPage { id, page });
                 self.pending.len() - 1
@@ -276,18 +274,6 @@ mod tests {
     }
 
     #[test]
-    fn store_should_copy_page() {
-        let file = open_temp_file();
-        let mut pager = FilePager::open(file.try_clone().unwrap(), 1).unwrap();
-        let mut page = make_page(0xAA);
-
-        let id = pager.store(&page);
-        page[PAGE_SIZE - 1] = 0xBB;
-
-        assert_eq!(pager.get(id)[PAGE_SIZE - 1], 0xAA);
-    }
-
-    #[test]
     fn write_should_do_nothing_without_pending_pages() {
         let file = open_temp_file();
 
@@ -403,7 +389,7 @@ mod tests {
     }
 
     fn marker_on_disk(file: &File, id: u64) -> u8 {
-        let mut page = vec![0; PAGE_SIZE];
+        let mut page = [0; PAGE_SIZE];
 
         file.read_exact_at(&mut page, id * PAGE_SIZE as u64).unwrap();
         page[PAGE_SIZE - 1]

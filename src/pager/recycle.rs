@@ -1,6 +1,6 @@
-use super::{Pager, assert_fits_in_page};
+use super::Pager;
 use crate::free_list::FreeList;
-use crate::node::PAGE_SIZE;
+use crate::node::Page;
 
 pub struct RecyclePager<'a, P: Pager> {
     inner: &'a mut P,
@@ -14,23 +14,21 @@ impl<'a, P: Pager> RecyclePager<'a, P> {
 }
 
 impl<P: Pager> Pager for RecyclePager<'_, P> {
-    fn get(&self, id: u64) -> &[u8] {
+    fn get(&self, id: u64) -> &Page {
         self.inner.get(id)
     }
 
-    fn store(&mut self, page: &[u8]) -> u64 {
-        assert_fits_in_page(page);
-
+    fn store(&mut self, page: &Page) -> u64 {
         match self.free.pop(self.inner) {
             Some(id) => {
-                self.inner.get_mut(id).copy_from_slice(&page[..PAGE_SIZE]);
+                *self.inner.get_mut(id) = *page;
                 id
             }
             None => self.inner.store(page),
         }
     }
 
-    fn get_mut(&mut self, id: u64) -> &mut [u8] {
+    fn get_mut(&mut self, id: u64) -> &mut Page {
         self.inner.get_mut(id)
     }
 
@@ -42,6 +40,7 @@ impl<P: Pager> Pager for RecyclePager<'_, P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node::PAGE_SIZE;
     use crate::pager::memory::MemoryPager;
     use crate::test_helpers::make_page;
 

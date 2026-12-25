@@ -1,25 +1,16 @@
 use crate::error::{Error, Result};
-use crate::node::{self, ChildRef, HEADER_SIZE, INTERNAL, LEAF, MAX_KEY_SIZE, MAX_VAL_SIZE, PAGE_SIZE};
+use crate::node::{ChildRef, HEADER_SIZE, MAX_KEY_SIZE, MAX_VAL_SIZE, Node, NodeType, PAGE_SIZE};
 use crate::pager::Pager;
 
 pub struct BTree {
     pub root: u64,
 }
 
-enum Merge {
-    Left(Vec<u8>),
-    Right(Vec<u8>),
-}
-
 impl BTree {
     pub fn create(pager: &mut impl Pager) -> BTree {
-        let mut leaf = vec![0; PAGE_SIZE];
+        let sentinel: (&[u8], &[u8]) = (b"", b"");
 
-        node::set_type(&mut leaf, LEAF);
-        node::set_key_count(&mut leaf, 1);
-        node::set_entry(&mut leaf, 0, 0, &[], &[]);
-
-        BTree { root: pager.store(&leaf) }
+        BTree { root: pager.store(Node::leaf(&[sentinel]).page()) }
     }
 
     pub fn get<'p>(&self, pager: &'p impl Pager, key: &[u8]) -> Result<&'p [u8]> {
@@ -27,19 +18,16 @@ impl BTree {
             return Err(Error::KeyInvalid);
         }
 
-        let mut node = pager.get(self.root);
+        let mut node = read(pager, self.root);
 
-        while node::get_type(node) == INTERNAL {
-            node = pager.get(node::get_ptr(node, find_child(node, key)));
+        while node.node_type() == NodeType::Internal {
+            node = read(pager, node.ptr(find_child(&node, key)));
         }
 
-        let position = node::find_position(node, key);
-
-        if !position.found {
-            return Err(Error::NotFound);
+        match node.find_position(key) {
+            Ok(index) => Ok(node.into_val(index)),
+            Err(_) => Err(Error::NotFound),
         }
-
-        Ok(node::get_val(node, position.index))
     }
 
     pub fn insert(&mut self, pager: &mut impl Pager, key: &[u8], val: &[u8]) -> Result<()> {
@@ -51,9 +39,7 @@ impl BTree {
             return Err(Error::ValInvalid);
         }
 
-        let mut new = vec![0; 2 * PAGE_SIZE];
-        let root = pager.get(self.root).to_vec();
-        insert_into(pager, &mut new, &root, key, val);
+        let new = insert_into(pager, self.root, key, val);
 
         self.store_new_root(pager, &new);
         Ok(())
@@ -64,38 +50,40 @@ impl BTree {
             return Err(Error::KeyInvalid);
         }
 
-        let mut new = vec![0; 2 * PAGE_SIZE];
-        let root = pager.get(self.root).to_vec();
-
-        if !remove_from(pager, &mut new, &root, key) {
-            return Err(Error::NotFound);
-        }
+        let new = remove_from(pager, self.root, key).ok_or(Error::NotFound)?;
 
         self.store_new_root(pager, &new);
         self.shrink_root(pager);
         Ok(())
     }
 
-    fn store_new_root(&mut self, pager: &mut impl Pager, new: &[u8]) {
-        let children = store_split(pager, self.root, new);
+    fn store_new_root(&mut self, pager: &mut impl Pager, new: &Node<Vec<u8>>) {
+        let stored = store_split(pager, self.root, new);
 
-        self.root = if children.len() == 1 { children[0].id } else { store_root(pager, &children) };
+        self.root = match stored.as_slice() {
+            [(id, _)] => *id,
+            _ => pager.store(Node::internal(&child_refs(&stored)).page()),
+        };
     }
 
     fn shrink_root(&mut self, pager: &mut impl Pager) {
         loop {
-            let root = pager.get(self.root);
+            let root = read(pager, self.root);
 
-            if node::get_type(root) != INTERNAL || node::get_key_count(root) != 1 {
+            if root.node_type() != NodeType::Internal || root.key_count() != 1 {
                 return;
             }
 
-            let child_id = node::get_ptr(root, 0);
+            let child_id = root.ptr(0);
 
             pager.free(self.root);
             self.root = child_id;
         }
     }
+}
+
+fn read(pager: &impl Pager, id: u64) -> Node<&[u8]> {
+    Node::new(pager.get(id).as_slice())
 }
 
 fn key_is_valid(key: &[u8]) -> bool {
@@ -106,145 +94,121 @@ fn val_is_valid(val: &[u8]) -> bool {
     val.len() <= MAX_VAL_SIZE
 }
 
-fn find_child(node: &[u8], key: &[u8]) -> u16 {
-    let position = node::find_position(node, key);
-
-    assert!(position.found || position.index > 0);
-    if position.found { position.index } else { position.index - 1 }
+fn find_child(node: &Node<&[u8]>, key: &[u8]) -> usize {
+    match node.find_position(key) {
+        Ok(index) => index,
+        Err(index) => {
+            assert!(index > 0, "the first key of an internal node is the smallest");
+            index - 1
+        }
+    }
 }
 
-fn insert_into(pager: &mut impl Pager, new: &mut [u8], node: &[u8], key: &[u8], val: &[u8]) {
-    if node::get_type(node) == LEAF {
-        let position = node::find_position(node, key);
+fn insert_into(pager: &mut impl Pager, node_id: u64, key: &[u8], val: &[u8]) -> Node<Vec<u8>> {
+    let node = read(pager, node_id);
 
-        if position.found {
-            node::leaf_update(new, node, position.index, key, val);
-        } else {
-            node::leaf_insert(new, node, position.index, key, val);
-        }
-
-        return;
+    if node.node_type() == NodeType::Leaf {
+        return match node.find_position(key) {
+            Ok(index) => Node::leaf_update(&node, index, key, val),
+            Err(index) => Node::leaf_insert(&node, index, key, val),
+        };
     }
 
-    let child_index = find_child(node, key);
-    let child_id = node::get_ptr(node, child_index);
+    let child_index = find_child(&node, key);
+    let child_id = node.ptr(child_index);
 
-    let mut child = vec![0; 2 * PAGE_SIZE];
-    let old_child = pager.get(child_id).to_vec();
-    insert_into(pager, &mut child, &old_child, key, val);
+    let child = insert_into(pager, child_id, key, val);
+    let stored = store_split(pager, child_id, &child);
 
-    let children = store_split(pager, child_id, &child);
-
-    node::replace_children(new, node, child_index, 1, &children);
+    Node::replace_children(&read(pager, node_id), child_index, 1, &child_refs(&stored))
 }
 
-fn store_split(pager: &mut impl Pager, old_id: u64, node: &[u8]) -> Vec<ChildRef> {
-    let pieces = node::split(node);
+fn store_split(pager: &mut impl Pager, old_id: u64, node: &Node<Vec<u8>>) -> Vec<(u64, Node<Vec<u8>>)> {
+    let pieces = node.split();
 
     pager.free(old_id);
 
-    pieces.iter().map(|piece| ChildRef { id: pager.store(piece), key: node::get_key(piece, 0).to_vec() }).collect()
+    pieces.into_iter().map(|piece| (pager.store(piece.page()), piece)).collect()
 }
 
-fn store_root(pager: &mut impl Pager, children: &[ChildRef]) -> u64 {
-    let mut root = vec![0; PAGE_SIZE];
-
-    node::set_type(&mut root, INTERNAL);
-    node::set_key_count(&mut root, children.len() as u16);
-
-    for (k, child) in children.iter().enumerate() {
-        node::set_entry(&mut root, k as u16, child.id, &child.key, &[]);
-    }
-
-    pager.store(&root)
+fn child_refs(stored: &[(u64, Node<Vec<u8>>)]) -> Vec<ChildRef<'_>> {
+    stored.iter().map(|(id, piece)| ChildRef { id: *id, key: piece.key(0) }).collect()
 }
 
-fn remove_from(pager: &mut impl Pager, new: &mut [u8], node: &[u8], key: &[u8]) -> bool {
-    if node::get_type(node) == LEAF {
-        let position = node::find_position(node, key);
+fn remove_from(pager: &mut impl Pager, node_id: u64, key: &[u8]) -> Option<Node<Vec<u8>>> {
+    let node = read(pager, node_id);
 
-        if !position.found {
-            return false;
-        }
-
-        node::leaf_remove(new, node, position.index);
-        return true;
+    if node.node_type() == NodeType::Leaf {
+        return node.find_position(key).ok().map(|index| Node::leaf_remove(&node, index));
     }
 
-    let child_index = find_child(node, key);
-    let child_id = node::get_ptr(node, child_index);
+    let child_index = find_child(&node, key);
+    let child_id = node.ptr(child_index);
 
-    let mut child = vec![0; 2 * PAGE_SIZE];
-    let old_child = pager.get(child_id).to_vec();
+    let child = remove_from(pager, child_id, key)?;
 
-    if !remove_from(pager, &mut child, &old_child, key) {
-        return false;
+    if let Some((left_index, merged)) = merge_with_sibling(pager, node_id, child_index, &child) {
+        return Some(store_merged(pager, node_id, left_index, &merged));
     }
 
-    match should_merge(pager, node, child_index, &child) {
-        Some(Merge::Left(sibling)) => {
-            store_merged(pager, new, node, child_index - 1, &sibling, &child);
-            return true;
-        }
-        Some(Merge::Right(sibling)) => {
-            store_merged(pager, new, node, child_index, &child, &sibling);
-            return true;
-        }
-        None => {}
-    }
-
-    if node::get_key_count(&child) == 0 {
-        assert!(node::get_key_count(node) == 1 && child_index == 0);
+    if child.key_count() == 0 {
+        assert!(read(pager, node_id).key_count() == 1 && child_index == 0);
 
         pager.free(child_id);
-        node::set_type(new, INTERNAL);
-        node::set_key_count(new, 0);
-        return true;
+        return Some(Node::internal(&[]));
     }
 
-    let children = store_split(pager, child_id, &child);
+    let stored = store_split(pager, child_id, &child);
 
-    node::replace_children(new, node, child_index, 1, &children);
-    true
+    Some(Node::replace_children(&read(pager, node_id), child_index, 1, &child_refs(&stored)))
 }
 
-fn should_merge(pager: &impl Pager, parent: &[u8], index: u16, updated: &[u8]) -> Option<Merge> {
-    if node::get_size(updated) > PAGE_SIZE / 4 {
+fn merge_with_sibling(
+    pager: &impl Pager,
+    parent_id: u64,
+    index: usize,
+    updated: &Node<Vec<u8>>,
+) -> Option<(usize, Node<Vec<u8>>)> {
+    if updated.size() > PAGE_SIZE / 4 {
         return None;
     }
 
-    if index > 0 {
-        let left = pager.get(node::get_ptr(parent, index - 1));
+    let parent = read(pager, parent_id);
 
-        if fits_merged(left, updated) {
-            return Some(Merge::Left(left.to_vec()));
+    if index > 0 {
+        let left = read(pager, parent.ptr(index - 1));
+
+        if fits_merged(&left, updated) {
+            return Some((index - 1, Node::merge(&left, updated)));
         }
     }
 
-    if index + 1 < node::get_key_count(parent) {
-        let right = pager.get(node::get_ptr(parent, index + 1));
+    if index + 1 < parent.key_count() {
+        let right = read(pager, parent.ptr(index + 1));
 
-        if fits_merged(updated, right) {
-            return Some(Merge::Right(right.to_vec()));
+        if fits_merged(updated, &right) {
+            return Some((index, Node::merge(updated, &right)));
         }
     }
 
     None
 }
 
-fn store_merged(pager: &mut impl Pager, new: &mut [u8], node: &[u8], index: u16, left: &[u8], right: &[u8]) {
-    let mut merged = vec![0; PAGE_SIZE];
-    node::merge(&mut merged, left, right);
+fn store_merged(pager: &mut impl Pager, parent_id: u64, left_index: usize, merged: &Node<Vec<u8>>) -> Node<Vec<u8>> {
+    let parent = read(pager, parent_id);
+    let left_id = parent.ptr(left_index);
+    let right_id = parent.ptr(left_index + 1);
 
-    pager.free(node::get_ptr(node, index));
-    pager.free(node::get_ptr(node, index + 1));
+    pager.free(left_id);
+    pager.free(right_id);
 
-    let child = ChildRef { id: pager.store(&merged), key: node::get_key(&merged, 0).to_vec() };
-    node::replace_children(new, node, index, 2, &[child]);
+    let child = ChildRef { id: pager.store(merged.page()), key: merged.key(0) };
+
+    Node::replace_children(&read(pager, parent_id), left_index, 2, &[child])
 }
 
-fn fits_merged(left: &[u8], right: &[u8]) -> bool {
-    node::get_size(left) + node::get_size(right) - HEADER_SIZE <= PAGE_SIZE
+fn fits_merged(left: &Node<impl AsRef<[u8]>>, right: &Node<impl AsRef<[u8]>>) -> bool {
+    left.size() + right.size() - HEADER_SIZE <= PAGE_SIZE
 }
 
 #[cfg(test)]
@@ -373,7 +337,7 @@ mod tests {
 
         tree.insert(&mut memory, b"a", b"updated").unwrap();
 
-        assert_eq!(node::get_key_count(memory.get(tree.root)), 2);
+        assert_eq!(read(&memory, tree.root).key_count(), 2);
     }
 
     #[test]
@@ -408,11 +372,11 @@ mod tests {
         let mut tree = BTree::create(&mut memory);
         tree.insert(&mut memory, b"a", val_of_size(2000)).unwrap();
         tree.insert(&mut memory, b"b", val_of_size(10)).unwrap();
-        assert_eq!(node::get_type(memory.get(tree.root)), LEAF);
+        assert_eq!(read(&memory, tree.root).node_type(), NodeType::Leaf);
 
         tree.insert(&mut memory, b"b", val_of_size(3000)).unwrap();
 
-        assert_eq!(node::get_type(memory.get(tree.root)), INTERNAL);
+        assert_eq!(read(&memory, tree.root).node_type(), NodeType::Internal);
         assert_tree_matches(&tree, &memory, &expected);
     }
 
@@ -430,9 +394,9 @@ mod tests {
 
         tree.insert(&mut memory, b"b", val_of_size(3000)).unwrap();
 
-        let root = memory.get(tree.root);
-        assert_eq!(node::get_type(root), INTERNAL);
-        assert_eq!(node::get_key_count(root), 3);
+        let root = read(&memory, tree.root);
+        assert_eq!(root.node_type(), NodeType::Internal);
+        assert_eq!(root.key_count(), 3);
         assert_tree_matches(&tree, &memory, &expected);
     }
 
@@ -443,7 +407,7 @@ mod tests {
 
         insert_many_keys(&mut tree, &mut memory);
 
-        assert_eq!(node::get_type(memory.get(tree.root)), INTERNAL);
+        assert_eq!(read(&memory, tree.root).node_type(), NodeType::Internal);
     }
 
     #[test]
