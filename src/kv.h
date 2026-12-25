@@ -5,17 +5,21 @@
 #include <stdint.h>
 
 #include "btree.h"
+#include "free_list.h"
 #include "pager_file.h"
+#include "pager_recycle.h"
 #include "slice.h"
 
 #define KV_MAGIC          "SandroDB"
 #define KV_MAGIC_SIZE     8
-#define KV_FORMAT_VERSION 1
-#define KV_META_SIZE      32
+#define KV_FORMAT_VERSION 2
+#define KV_META_SIZE      64
 
 typedef struct {
     int fd;
     file_pager pager;
+    free_list free;
+    recycle_pager recycle;
     btree tree;
     bool failed;
 } kv;

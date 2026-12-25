@@ -192,9 +192,13 @@ static void test_meta_page_layout(void) {
 
     assert(pread(db.fd, meta, KV_META_SIZE, 0) == KV_META_SIZE);
     assert(memcmp(meta, "SandroDB", 8) == 0);
-    assert(get_u64(meta + 8) == 1);
+    assert(get_u64(meta + 8) == 2);
     assert(get_u64(meta + 16) == db.tree.root);
     assert(get_u64(meta + 24) == db.pager.flushed);
+    assert(get_u64(meta + 32) == db.free.head_page);
+    assert(get_u64(meta + 40) == db.free.head_seq);
+    assert(get_u64(meta + 48) == db.free.tail_page);
+    assert(get_u64(meta + 56) == db.free.tail_seq);
 
     kv_close(&db);
 }

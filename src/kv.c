@@ -13,22 +13,26 @@
 typedef struct {
     uint64_t root;
     uint64_t flushed;
+    uint64_t head_page;
+    uint64_t head_seq;
+    uint64_t tail_page;
+    uint64_t tail_seq;
 } meta;
 
 static int open_file_synced(const char *path);
-static int read_meta(int fd, uint64_t file_size, uint64_t *root, uint64_t *flushed);
+static int read_meta(int fd, uint64_t file_size, meta *meta_on_disk);
+static bool meta_is_valid(meta meta_on_disk, uint64_t file_size);
 static meta current_meta(const kv *db);
 static int commit_or_revert(kv *db, meta before);
 static void revert(kv *db, meta before);
 static int commit(kv *db);
-static int write_meta(int fd, meta m);
-static void encode_meta(meta m, uint8_t page[KV_META_SIZE]);
+static int write_meta(int fd, meta meta_to_write);
+static void encode_meta(meta meta_to_write, uint8_t page[KV_META_SIZE]);
 static char *copy_string(const char *s);
 
 int kv_open(kv *db, const char *path) {
     struct stat st;
-    uint64_t root = 0;
-    uint64_t flushed = 1;
+    meta meta_on_disk = {.flushed = 1};
 
     db->fd = open_file_synced(path);
     db->failed = false;
@@ -43,7 +47,7 @@ int kv_open(kv *db, const char *path) {
     }
 
     if (st.st_size > 0) {
-        int status = read_meta(db->fd, (uint64_t)st.st_size, &root, &flushed);
+        int status = read_meta(db->fd, (uint64_t)st.st_size, &meta_on_disk);
 
         if (status != KV_OK) {
             close(db->fd);
@@ -51,16 +55,27 @@ int kv_open(kv *db, const char *path) {
         }
     }
 
-    if (file_pager_init(&db->pager, db->fd, flushed) != 0) {
+    if (file_pager_init(&db->pager, db->fd, meta_on_disk.flushed) != 0) {
         file_pager_destroy(&db->pager);
         close(db->fd);
         return KV_IO_ERROR;
     }
 
+    recycle_pager_init(&db->recycle, &db->pager.base, &db->free);
+
     if (st.st_size == 0) {
-        btree_create(&db->tree, &db->pager.base);
+        free_list_create(&db->free, &db->pager.base);
+        btree_create(&db->tree, &db->recycle.base);
     } else {
-        db->tree = (btree){.pager = &db->pager.base, .root = root};
+        db->free = (free_list){
+            .pager = &db->pager.base,
+            .head_page = meta_on_disk.head_page,
+            .head_seq = meta_on_disk.head_seq,
+            .tail_page = meta_on_disk.tail_page,
+            .tail_seq = meta_on_disk.tail_seq,
+            .max_seq = meta_on_disk.tail_seq,
+        };
+        db->tree = (btree){.pager = &db->recycle.base, .root = meta_on_disk.root};
     }
 
     return KV_OK;
@@ -120,31 +135,49 @@ static int open_file_synced(const char *path) {
     return fd;
 }
 
-static int read_meta(int fd, uint64_t file_size, uint64_t *root, uint64_t *flushed) {
-    uint8_t meta[KV_META_SIZE];
-    ssize_t bytes_read = pread(fd, meta, KV_META_SIZE, 0);
+static int read_meta(int fd, uint64_t file_size, meta *meta_on_disk) {
+    uint8_t page[KV_META_SIZE];
+    ssize_t bytes_read = pread(fd, page, KV_META_SIZE, 0);
 
     if (bytes_read < 0) {
         return KV_IO_ERROR;
     }
 
-    if (bytes_read != KV_META_SIZE || memcmp(meta, KV_MAGIC, KV_MAGIC_SIZE) != 0
-        || get_u64(meta + 8) != KV_FORMAT_VERSION) {
+    if (bytes_read != KV_META_SIZE || memcmp(page, KV_MAGIC, KV_MAGIC_SIZE) != 0
+        || get_u64(page + 8) != KV_FORMAT_VERSION) {
         return KV_BAD_FILE;
     }
 
-    *root = get_u64(meta + 16);
-    *flushed = get_u64(meta + 24);
+    meta_on_disk->root = get_u64(page + 16);
+    meta_on_disk->flushed = get_u64(page + 24);
+    meta_on_disk->head_page = get_u64(page + 32);
+    meta_on_disk->head_seq = get_u64(page + 40);
+    meta_on_disk->tail_page = get_u64(page + 48);
+    meta_on_disk->tail_seq = get_u64(page + 56);
 
-    if (*root == 0 || *root >= *flushed || *flushed > file_size / BTREE_PAGE_SIZE) {
-        return KV_BAD_FILE;
-    }
+    return meta_is_valid(*meta_on_disk, file_size) ? KV_OK : KV_BAD_FILE;
+}
 
-    return KV_OK;
+static bool meta_is_valid(meta meta_on_disk, uint64_t file_size) {
+    bool page_ids_valid = meta_on_disk.root != 0 && meta_on_disk.root < meta_on_disk.flushed
+                          && meta_on_disk.head_page != 0 && meta_on_disk.head_page < meta_on_disk.flushed
+                          && meta_on_disk.tail_page != 0 && meta_on_disk.tail_page < meta_on_disk.flushed;
+
+    bool seqs_valid = meta_on_disk.head_seq <= meta_on_disk.tail_seq;
+    bool fits_in_file = meta_on_disk.flushed <= file_size / BTREE_PAGE_SIZE;
+
+    return page_ids_valid && seqs_valid && fits_in_file;
 }
 
 static meta current_meta(const kv *db) {
-    return (meta){.root = db->tree.root, .flushed = db->pager.flushed};
+    return (meta){
+        .root = db->tree.root,
+        .flushed = db->pager.flushed,
+        .head_page = db->free.head_page,
+        .head_seq = db->free.head_seq,
+        .tail_page = db->free.tail_page,
+        .tail_seq = db->free.tail_seq,
+    };
 }
 
 static int commit_or_revert(kv *db, meta before) {
@@ -163,12 +196,17 @@ static int commit_or_revert(kv *db, meta before) {
         return KV_IO_ERROR;
     }
 
+    free_list_set_max_seq(&db->free);
     return KV_OK;
 }
 
 static void revert(kv *db, meta before) {
     file_pager_discard(&db->pager, before.flushed);
     db->tree.root = before.root;
+    db->free.head_page = before.head_page;
+    db->free.head_seq = before.head_seq;
+    db->free.tail_page = before.tail_page;
+    db->free.tail_seq = before.tail_seq;
 }
 
 static int commit(kv *db) {
@@ -187,10 +225,10 @@ static int commit(kv *db) {
     return KV_OK;
 }
 
-static int write_meta(int fd, meta m) {
+static int write_meta(int fd, meta meta_to_write) {
     uint8_t page[KV_META_SIZE];
 
-    encode_meta(m, page);
+    encode_meta(meta_to_write, page);
 
     if (pwrite(fd, page, KV_META_SIZE, 0) != KV_META_SIZE) {
         return -1;
@@ -199,11 +237,15 @@ static int write_meta(int fd, meta m) {
     return fsync(fd);
 }
 
-static void encode_meta(meta m, uint8_t page[KV_META_SIZE]) {
+static void encode_meta(meta meta_to_write, uint8_t page[KV_META_SIZE]) {
     memcpy(page, KV_MAGIC, KV_MAGIC_SIZE);
     set_u64(page + 8, KV_FORMAT_VERSION);
-    set_u64(page + 16, m.root);
-    set_u64(page + 24, m.flushed);
+    set_u64(page + 16, meta_to_write.root);
+    set_u64(page + 24, meta_to_write.flushed);
+    set_u64(page + 32, meta_to_write.head_page);
+    set_u64(page + 40, meta_to_write.head_seq);
+    set_u64(page + 48, meta_to_write.tail_page);
+    set_u64(page + 56, meta_to_write.tail_seq);
 }
 
 static char *copy_string(const char *s) {
