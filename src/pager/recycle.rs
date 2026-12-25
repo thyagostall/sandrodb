@@ -1,4 +1,4 @@
-use super::Pager;
+use super::{PageId, Pager};
 use crate::free_list::FreeList;
 use crate::node::Page;
 
@@ -14,11 +14,11 @@ impl<'a, P: Pager> RecyclePager<'a, P> {
 }
 
 impl<P: Pager> Pager for RecyclePager<'_, P> {
-    fn get(&self, id: u64) -> &Page {
+    fn get(&self, id: PageId) -> &Page {
         self.inner.get(id)
     }
 
-    fn store(&mut self, page: &Page) -> u64 {
+    fn store(&mut self, page: &Page) -> PageId {
         match self.free.pop(self.inner) {
             Some(id) => {
                 *self.inner.get_mut(id) = *page;
@@ -28,11 +28,11 @@ impl<P: Pager> Pager for RecyclePager<'_, P> {
         }
     }
 
-    fn get_mut(&mut self, id: u64) -> &mut Page {
+    fn get_mut(&mut self, id: PageId) -> &mut Page {
         self.inner.get_mut(id)
     }
 
-    fn free(&mut self, id: u64) {
+    fn free(&mut self, id: PageId) {
         self.free.push(self.inner, id);
     }
 }
@@ -66,7 +66,7 @@ mod tests {
 
         let id = recycle.store(&make_page(0xAA));
 
-        assert_eq!(id, head_page + 1);
+        assert_eq!(id.raw(), head_page.raw() + 1);
         assert_eq!(recycle.get(id)[PAGE_SIZE - 1], 0xAA);
     }
 

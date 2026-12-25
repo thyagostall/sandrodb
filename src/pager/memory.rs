@@ -1,4 +1,4 @@
-use super::{Pager, assert_valid_id};
+use super::{PageId, Pager};
 use crate::node::Page;
 
 pub struct MemoryPager {
@@ -14,10 +14,8 @@ impl MemoryPager {
         self.pages.iter().filter(|page| page.is_some()).count() as u64
     }
 
-    fn page(&self, id: u64) -> &Page {
-        assert_valid_id(id);
-
-        self.pages.get(id as usize).and_then(Option::as_ref).expect("page is not stored")
+    fn page(&self, id: PageId) -> &Page {
+        self.pages.get(id.raw() as usize).and_then(Option::as_ref).expect("page is not stored")
     }
 }
 
@@ -28,25 +26,25 @@ impl Default for MemoryPager {
 }
 
 impl Pager for MemoryPager {
-    fn get(&self, id: u64) -> &Page {
+    fn get(&self, id: PageId) -> &Page {
         self.page(id)
     }
 
-    fn store(&mut self, page: &Page) -> u64 {
+    fn store(&mut self, page: &Page) -> PageId {
         self.pages.push(Some(Box::new(*page)));
-        self.pages.len() as u64 - 1
+        PageId::new(self.pages.len() as u64 - 1)
     }
 
-    fn get_mut(&mut self, id: u64) -> &mut Page {
+    fn get_mut(&mut self, id: PageId) -> &mut Page {
         self.page(id);
 
-        self.pages[id as usize].as_mut().unwrap()
+        self.pages[id.raw() as usize].as_mut().unwrap()
     }
 
-    fn free(&mut self, id: u64) {
+    fn free(&mut self, id: PageId) {
         self.page(id);
 
-        self.pages[id as usize] = None;
+        self.pages[id.raw() as usize] = None;
     }
 }
 
@@ -95,8 +93,8 @@ mod tests {
         let first = memory.store(&page);
         let second = memory.store(&page);
 
-        assert_eq!(first, 1);
-        assert_eq!(second, 2);
+        assert_eq!(first, PageId::new(1));
+        assert_eq!(second, PageId::new(2));
     }
 
     #[test]
@@ -104,11 +102,11 @@ mod tests {
         let mut memory = MemoryPager::new();
 
         for i in 1..=100u8 {
-            assert_eq!(memory.store(&make_page(i)), u64::from(i));
+            assert_eq!(memory.store(&make_page(i)), PageId::new(u64::from(i)));
         }
 
         for i in 1..=100u8 {
-            assert_eq!(memory.get(u64::from(i))[PAGE_SIZE - 1], i);
+            assert_eq!(memory.get(PageId::new(u64::from(i)))[PAGE_SIZE - 1], i);
         }
     }
 }

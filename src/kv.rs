@@ -8,6 +8,7 @@ use crate::bytes::{get_u64, set_u64};
 use crate::error::{Error, Result};
 use crate::free_list::FreeList;
 use crate::node::PAGE_SIZE;
+use crate::pager::PageId;
 use crate::pager::file::FilePager;
 use crate::pager::recycle::RecyclePager;
 
@@ -24,11 +25,11 @@ pub struct Kv {
 
 #[derive(Clone, Copy)]
 struct Meta {
-    root: u64,
+    root: PageId,
     flushed: u64,
-    head_page: u64,
+    head_page: PageId,
     head_seq: u64,
-    tail_page: u64,
+    tail_page: PageId,
     tail_seq: u64,
 }
 
@@ -152,33 +153,30 @@ fn read_meta(file: &File, file_size: u64) -> Result<Meta> {
         return Err(Error::BadFile);
     }
 
+    let flushed = get_u64(&page[24..]);
+    let page_id = |pos: usize| page_id_on_disk(get_u64(&page[pos..]), flushed).ok_or(Error::BadFile);
+
     let meta_on_disk = Meta {
-        root: get_u64(&page[16..]),
-        flushed: get_u64(&page[24..]),
-        head_page: get_u64(&page[32..]),
+        root: page_id(16)?,
+        flushed,
+        head_page: page_id(32)?,
         head_seq: get_u64(&page[40..]),
-        tail_page: get_u64(&page[48..]),
+        tail_page: page_id(48)?,
         tail_seq: get_u64(&page[56..]),
     };
 
-    if !meta_is_valid(meta_on_disk, file_size) {
+    let seqs_valid = meta_on_disk.head_seq <= meta_on_disk.tail_seq;
+    let fits_in_file = flushed <= file_size / PAGE_SIZE as u64;
+
+    if !seqs_valid || !fits_in_file {
         return Err(Error::BadFile);
     }
 
     Ok(meta_on_disk)
 }
 
-fn meta_is_valid(meta_on_disk: Meta, file_size: u64) -> bool {
-    let page_id_valid = |id: u64| id != 0 && id < meta_on_disk.flushed;
-
-    let page_ids_valid = page_id_valid(meta_on_disk.root)
-        && page_id_valid(meta_on_disk.head_page)
-        && page_id_valid(meta_on_disk.tail_page);
-
-    let seqs_valid = meta_on_disk.head_seq <= meta_on_disk.tail_seq;
-    let fits_in_file = meta_on_disk.flushed <= file_size / PAGE_SIZE as u64;
-
-    page_ids_valid && seqs_valid && fits_in_file
+fn page_id_on_disk(raw: u64, flushed: u64) -> Option<PageId> {
+    (raw != 0 && raw < flushed).then(|| PageId::new(raw))
 }
 
 fn write_meta(file: &File, meta_to_write: Meta) -> io::Result<()> {
@@ -191,11 +189,11 @@ fn encode_meta(meta_to_write: Meta) -> [u8; META_SIZE] {
 
     page[..8].copy_from_slice(MAGIC);
     set_u64(&mut page[8..], FORMAT_VERSION);
-    set_u64(&mut page[16..], meta_to_write.root);
+    set_u64(&mut page[16..], meta_to_write.root.raw());
     set_u64(&mut page[24..], meta_to_write.flushed);
-    set_u64(&mut page[32..], meta_to_write.head_page);
+    set_u64(&mut page[32..], meta_to_write.head_page.raw());
     set_u64(&mut page[40..], meta_to_write.head_seq);
-    set_u64(&mut page[48..], meta_to_write.tail_page);
+    set_u64(&mut page[48..], meta_to_write.tail_page.raw());
     set_u64(&mut page[56..], meta_to_write.tail_seq);
 
     page
@@ -273,11 +271,11 @@ mod tests {
         db.pager.file().read_exact_at(&mut meta, 0).unwrap();
         assert_eq!(&meta[..8], b"SandroDB");
         assert_eq!(get_u64(&meta[8..]), 2);
-        assert_eq!(get_u64(&meta[16..]), db.tree.root);
+        assert_eq!(get_u64(&meta[16..]), db.tree.root.raw());
         assert_eq!(get_u64(&meta[24..]), db.pager.flushed);
-        assert_eq!(get_u64(&meta[32..]), db.free.head_page);
+        assert_eq!(get_u64(&meta[32..]), db.free.head_page.raw());
         assert_eq!(get_u64(&meta[40..]), db.free.head_seq);
-        assert_eq!(get_u64(&meta[48..]), db.free.tail_page);
+        assert_eq!(get_u64(&meta[48..]), db.free.tail_page.raw());
         assert_eq!(get_u64(&meta[56..]), db.free.tail_seq);
     }
 

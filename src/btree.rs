@@ -1,9 +1,9 @@
 use crate::error::{Error, Result};
 use crate::node::{ChildRef, HEADER_SIZE, MAX_KEY_SIZE, MAX_VAL_SIZE, Node, NodeType, PAGE_SIZE};
-use crate::pager::Pager;
+use crate::pager::{PageId, Pager};
 
 pub struct BTree {
-    pub root: u64,
+    pub root: PageId,
 }
 
 impl BTree {
@@ -21,7 +21,7 @@ impl BTree {
         let mut node = read(pager, self.root);
 
         while node.node_type() == NodeType::Internal {
-            node = read(pager, node.ptr(find_child(&node, key)));
+            node = read(pager, node.child(find_child(&node, key)));
         }
 
         match node.find_position(key) {
@@ -74,7 +74,7 @@ impl BTree {
                 return;
             }
 
-            let child_id = root.ptr(0);
+            let child_id = root.child(0);
 
             pager.free(self.root);
             self.root = child_id;
@@ -82,7 +82,7 @@ impl BTree {
     }
 }
 
-fn read(pager: &impl Pager, id: u64) -> Node<&[u8]> {
+fn read(pager: &impl Pager, id: PageId) -> Node<&[u8]> {
     Node::new(pager.get(id).as_slice())
 }
 
@@ -104,7 +104,7 @@ fn find_child(node: &Node<&[u8]>, key: &[u8]) -> usize {
     }
 }
 
-fn insert_into(pager: &mut impl Pager, node_id: u64, key: &[u8], val: &[u8]) -> Node<Vec<u8>> {
+fn insert_into(pager: &mut impl Pager, node_id: PageId, key: &[u8], val: &[u8]) -> Node<Vec<u8>> {
     let node = read(pager, node_id);
 
     if node.node_type() == NodeType::Leaf {
@@ -115,7 +115,7 @@ fn insert_into(pager: &mut impl Pager, node_id: u64, key: &[u8], val: &[u8]) -> 
     }
 
     let child_index = find_child(&node, key);
-    let child_id = node.ptr(child_index);
+    let child_id = node.child(child_index);
 
     let child = insert_into(pager, child_id, key, val);
     let stored = store_split(pager, child_id, &child);
@@ -123,7 +123,7 @@ fn insert_into(pager: &mut impl Pager, node_id: u64, key: &[u8], val: &[u8]) -> 
     Node::replace_children(&read(pager, node_id), child_index, 1, &child_refs(&stored))
 }
 
-fn store_split(pager: &mut impl Pager, old_id: u64, node: &Node<Vec<u8>>) -> Vec<(u64, Node<Vec<u8>>)> {
+fn store_split(pager: &mut impl Pager, old_id: PageId, node: &Node<Vec<u8>>) -> Vec<(PageId, Node<Vec<u8>>)> {
     let pieces = node.split();
 
     pager.free(old_id);
@@ -131,11 +131,11 @@ fn store_split(pager: &mut impl Pager, old_id: u64, node: &Node<Vec<u8>>) -> Vec
     pieces.into_iter().map(|piece| (pager.store(piece.page()), piece)).collect()
 }
 
-fn child_refs(stored: &[(u64, Node<Vec<u8>>)]) -> Vec<ChildRef<'_>> {
+fn child_refs(stored: &[(PageId, Node<Vec<u8>>)]) -> Vec<ChildRef<'_>> {
     stored.iter().map(|(id, piece)| ChildRef { id: *id, key: piece.key(0) }).collect()
 }
 
-fn remove_from(pager: &mut impl Pager, node_id: u64, key: &[u8]) -> Option<Node<Vec<u8>>> {
+fn remove_from(pager: &mut impl Pager, node_id: PageId, key: &[u8]) -> Option<Node<Vec<u8>>> {
     let node = read(pager, node_id);
 
     if node.node_type() == NodeType::Leaf {
@@ -143,7 +143,7 @@ fn remove_from(pager: &mut impl Pager, node_id: u64, key: &[u8]) -> Option<Node<
     }
 
     let child_index = find_child(&node, key);
-    let child_id = node.ptr(child_index);
+    let child_id = node.child(child_index);
 
     let child = remove_from(pager, child_id, key)?;
 
@@ -165,7 +165,7 @@ fn remove_from(pager: &mut impl Pager, node_id: u64, key: &[u8]) -> Option<Node<
 
 fn merge_with_sibling(
     pager: &impl Pager,
-    parent_id: u64,
+    parent_id: PageId,
     index: usize,
     updated: &Node<Vec<u8>>,
 ) -> Option<(usize, Node<Vec<u8>>)> {
@@ -176,7 +176,7 @@ fn merge_with_sibling(
     let parent = read(pager, parent_id);
 
     if index > 0 {
-        let left = read(pager, parent.ptr(index - 1));
+        let left = read(pager, parent.child(index - 1));
 
         if fits_merged(&left, updated) {
             return Some((index - 1, Node::merge(&left, updated)));
@@ -184,7 +184,7 @@ fn merge_with_sibling(
     }
 
     if index + 1 < parent.key_count() {
-        let right = read(pager, parent.ptr(index + 1));
+        let right = read(pager, parent.child(index + 1));
 
         if fits_merged(updated, &right) {
             return Some((index, Node::merge(updated, &right)));
@@ -194,10 +194,10 @@ fn merge_with_sibling(
     None
 }
 
-fn store_merged(pager: &mut impl Pager, parent_id: u64, left_index: usize, merged: &Node<Vec<u8>>) -> Node<Vec<u8>> {
+fn store_merged(pager: &mut impl Pager, parent_id: PageId, left_index: usize, merged: &Node<Vec<u8>>) -> Node<Vec<u8>> {
     let parent = read(pager, parent_id);
-    let left_id = parent.ptr(left_index);
-    let right_id = parent.ptr(left_index + 1);
+    let left_id = parent.child(left_index);
+    let right_id = parent.child(left_index + 1);
 
     pager.free(left_id);
     pager.free(right_id);

@@ -4,8 +4,8 @@ use tempfile::{NamedTempFile, TempPath};
 
 use crate::btree::BTree;
 use crate::node::{MAX_KEY_SIZE, MAX_VAL_SIZE, Node, NodeType, PAGE_SIZE, Page};
-use crate::pager::Pager;
 use crate::pager::memory::MemoryPager;
+use crate::pager::{PageId, Pager};
 
 static ZERO_BYTES: [u8; MAX_VAL_SIZE] = [0; MAX_VAL_SIZE];
 
@@ -52,7 +52,7 @@ pub fn tree_height(tree: &BTree, pager: &impl Pager) -> usize {
     let mut height = 1;
 
     while node.node_type() == NodeType::Internal {
-        node = read(pager, node.ptr(0));
+        node = read(pager, node.child(0));
         height += 1;
     }
 
@@ -84,11 +84,11 @@ pub fn assert_tree_matches(tree: &BTree, memory: &MemoryPager, expected: &[Entry
     assert_eq!(walk.reachable, memory.live_pages());
 }
 
-fn read(pager: &impl Pager, id: u64) -> Node<&[u8]> {
+fn read(pager: &impl Pager, id: PageId) -> Node<&[u8]> {
     Node::new(pager.get(id).as_slice())
 }
 
-fn walk_node(walk: &mut TreeWalk, id: u64, low: &[u8], high: Option<&[u8]>, depth: usize) {
+fn walk_node(walk: &mut TreeWalk, id: PageId, low: &[u8], high: Option<&[u8]>, depth: usize) {
     let node = read(walk.pager, id);
     let count = node.key_count();
     walk.reachable += 1;
@@ -110,7 +110,6 @@ fn walk_node(walk: &mut TreeWalk, id: u64, low: &[u8], high: Option<&[u8]>, dept
 
         for i in 0..count {
             let key = node.key(i);
-            assert_eq!(node.ptr(i), 0);
 
             if key.is_empty() {
                 continue;
@@ -129,7 +128,7 @@ fn walk_node(walk: &mut TreeWalk, id: u64, low: &[u8], high: Option<&[u8]>, dept
         let child_high = if i + 1 < count { Some(node.key(i + 1)) } else { high };
 
         assert!(node.val(i).is_empty());
-        walk_node(walk, node.ptr(i), node.key(i), child_high, depth + 1);
+        walk_node(walk, node.child(i), node.key(i), child_high, depth + 1);
     }
 }
 

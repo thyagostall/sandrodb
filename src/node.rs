@@ -1,4 +1,5 @@
 use crate::bytes::{get_u16, get_u64, set_u16, set_u64};
+use crate::pager::PageId;
 
 pub const PAGE_SIZE: usize = 4096;
 pub const MAX_KEY_SIZE: usize = 1000;
@@ -34,7 +35,7 @@ pub struct Node<B> {
 }
 
 pub struct ChildRef<'a> {
-    pub id: u64,
+    pub id: PageId,
     pub key: &'a [u8],
 }
 
@@ -55,7 +56,13 @@ impl<B: AsRef<[u8]>> Node<B> {
         usize::from(get_u16(&self.bytes()[KEY_COUNT_POS..]))
     }
 
-    pub fn ptr(&self, i: usize) -> u64 {
+    pub fn child(&self, i: usize) -> PageId {
+        assert_eq!(self.node_type(), NodeType::Internal);
+
+        PageId::new(self.ptr(i))
+    }
+
+    fn ptr(&self, i: usize) -> u64 {
         assert!(i < self.key_count());
 
         get_u64(&self.bytes()[HEADER_SIZE + POINTER_SIZE * i..])
@@ -202,7 +209,7 @@ impl Node<Vec<u8>> {
         let mut new = Node::empty(NodeType::Internal, children.len(), PAGE_SIZE);
 
         for (i, child) in children.iter().enumerate() {
-            new.set_entry(i, child.id, child.key, &[]);
+            new.set_entry(i, child.id.raw(), child.key, &[]);
         }
 
         new
@@ -259,7 +266,7 @@ impl Node<Vec<u8>> {
         new.copy_entries(0, old, 0, index);
 
         for (k, child) in children.iter().enumerate() {
-            new.set_entry(index + k, child.id, child.key, &[]);
+            new.set_entry(index + k, child.id.raw(), child.key, &[]);
         }
 
         new.copy_entries(index + children.len(), old, after, old_count - after);
@@ -988,7 +995,7 @@ mod tests {
     }
 
     fn child(id: u64, key: &str) -> ChildRef<'_> {
-        ChildRef { id, key: key.as_bytes() }
+        ChildRef { id: PageId::new(id), key: key.as_bytes() }
     }
 
     fn assert_entry(node: &Node<impl AsRef<[u8]>>, i: usize, key: &str, val: &str) {

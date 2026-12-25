@@ -79,7 +79,7 @@ fn remove_should_remove_first_key_of_leaf() {
     let mut tree = BTree::create(&mut memory);
     let mut expected = insert_numbered(&mut tree, &mut memory);
     let root = read(&memory, tree.root);
-    let first_key = read(&memory, root.ptr(1)).key(0).to_vec();
+    let first_key = read(&memory, root.child(1)).key(0).to_vec();
     let index = expected.iter().position(|entry| entry.key == first_key).unwrap();
     expected.remove(index);
 
@@ -303,7 +303,7 @@ fn remove_descending(tree: &mut BTree, memory: &mut MemoryPager, entries: &[Entr
     }
 }
 
-fn store_growing_key_leaves(memory: &mut MemoryPager) -> (Vec<u64>, Vec<Entry>) {
+fn store_growing_key_leaves(memory: &mut MemoryPager) -> (Vec<PageId>, Vec<Entry>) {
     let mut growing: Vec<Entry> = (1..=5).map(|i| Entry::new(&long_key(i), b"")).collect();
     growing[0].val = val_of_size(100).to_vec();
 
@@ -317,18 +317,18 @@ fn store_growing_key_leaves(memory: &mut MemoryPager) -> (Vec<u64>, Vec<Entry>) 
     (leaves, growing)
 }
 
-fn store_sentinel_leaf(memory: &mut MemoryPager) -> u64 {
+fn store_sentinel_leaf(memory: &mut MemoryPager) -> PageId {
     store_leaf(memory, &[Entry::new(b"", b"")])
 }
 
-fn store_leaf(memory: &mut MemoryPager, entries: &[Entry]) -> u64 {
+fn store_leaf(memory: &mut MemoryPager, entries: &[Entry]) -> PageId {
     let entries: Vec<(&[u8], &[u8])> =
         entries.iter().map(|entry| (entry.key.as_slice(), entry.val.as_slice())).collect();
 
     memory.store(Node::leaf(&entries).page())
 }
 
-fn store_internal(memory: &mut MemoryPager, children: &[u64]) -> u64 {
+fn store_internal(memory: &mut MemoryPager, children: &[PageId]) -> PageId {
     let first_keys: Vec<Vec<u8>> = children.iter().map(|&child| read(memory, child).key(0).to_vec()).collect();
     let children: Vec<ChildRef> = children.iter().zip(&first_keys).map(|(&id, key)| ChildRef { id, key }).collect();
 
