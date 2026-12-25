@@ -13,15 +13,19 @@ _Static_assert(FILE_PAGER_FIRST_CHUNK_SIZE % BTREE_PAGE_SIZE == 0,
 
 static const uint8_t *file_get(pager *p, uint64_t id);
 static uint64_t file_new(pager *p, const uint8_t *node);
+static uint8_t *file_set(pager *p, uint64_t id);
 static void file_free(pager *p, uint64_t id);
 static int write_page(file_pager *f, const pending_page *pending);
 static int extend_mapping(file_pager *f, uint64_t size);
+static uint8_t *find_pending(file_pager *f, uint64_t id);
+static uint8_t *add_pending(file_pager *f, uint64_t id, const uint8_t *content);
 static void grow_pending(file_pager *f);
 static void free_pending_pages(file_pager *f);
 
 static const pager_ops file_ops = {
     .get = file_get,
     .new = file_new,
+    .set = file_set,
     .free = file_free,
 };
 
@@ -71,11 +75,10 @@ void file_pager_discard(file_pager *f, uint64_t flushed) {
 
 static const uint8_t *file_get(pager *p, uint64_t id) {
     file_pager *f = (file_pager *)p;
+    uint8_t *pending = find_pending(f, id);
 
-    for (uint64_t i = 0; i < f->pending_count; i++) {
-        if (f->pending[i].id == id) {
-            return f->pending[i].page;
-        }
+    if (pending != NULL) {
+        return pending;
     }
 
     assert(id < f->flushed);
@@ -97,22 +100,22 @@ static const uint8_t *file_get(pager *p, uint64_t id) {
 
 static uint64_t file_new(pager *p, const uint8_t *node) {
     file_pager *f = (file_pager *)p;
-
-    if (f->pending_count == f->pending_capacity) {
-        grow_pending(f);
-    }
-
-    uint8_t *page = malloc(BTREE_PAGE_SIZE);
-
-    if (page == NULL) {
-        abort();
-    }
-
-    memcpy(page, node, BTREE_PAGE_SIZE);
     uint64_t id = f->flushed + f->appended++;
-    f->pending[f->pending_count++] = (pending_page){.id = id, .page = page};
+
+    add_pending(f, id, node);
 
     return id;
+}
+
+static uint8_t *file_set(pager *p, uint64_t id) {
+    file_pager *f = (file_pager *)p;
+    uint8_t *pending = find_pending(f, id);
+
+    if (pending != NULL) {
+        return pending;
+    }
+
+    return add_pending(f, id, file_get(p, id));
 }
 
 static void file_free(pager *p, uint64_t id) {
@@ -159,6 +162,33 @@ static int extend_mapping(file_pager *f, uint64_t size) {
     f->chunks[f->chunks_count++] = (file_chunk){.data = data, .size = alloc};
     f->chunks_byte_size += alloc;
     return 0;
+}
+
+static uint8_t *find_pending(file_pager *f, uint64_t id) {
+    for (uint64_t i = 0; i < f->pending_count; i++) {
+        if (f->pending[i].id == id) {
+            return f->pending[i].page;
+        }
+    }
+
+    return NULL;
+}
+
+static uint8_t *add_pending(file_pager *f, uint64_t id, const uint8_t *content) {
+    if (f->pending_count == f->pending_capacity) {
+        grow_pending(f);
+    }
+
+    uint8_t *page = malloc(BTREE_PAGE_SIZE);
+
+    if (page == NULL) {
+        abort();
+    }
+
+    memcpy(page, content, BTREE_PAGE_SIZE);
+    f->pending[f->pending_count++] = (pending_page){.id = id, .page = page};
+
+    return page;
 }
 
 static void grow_pending(file_pager *f) {

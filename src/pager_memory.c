@@ -8,6 +8,7 @@
 
 static uint64_t memory_new(pager *p, const uint8_t *node);
 static const uint8_t *memory_get(pager *p, uint64_t id);
+static uint8_t *memory_set(pager *p, uint64_t id);
 static void memory_free(pager *p, uint64_t id);
 static void grow(memory_pager *m);
 static void *allocate(size_t size);
@@ -15,6 +16,7 @@ static void *allocate(size_t size);
 static const pager_ops memory_ops = {
     .get = memory_get,
     .new = memory_new,
+    .set = memory_set,
     .free = memory_free,
 };
 
@@ -60,6 +62,13 @@ static uint64_t memory_new(pager *p, const uint8_t *node) {
 }
 
 static const uint8_t *memory_get(pager *p, uint64_t id) {
+    memory_pager *m = (memory_pager *)p;
+    assert(id < m->next_id && m->pages[id] != NULL);
+
+    return m->pages[id];
+}
+
+static uint8_t *memory_set(pager *p, uint64_t id) {
     memory_pager *m = (memory_pager *)p;
     assert(id < m->next_id && m->pages[id] != NULL);
 

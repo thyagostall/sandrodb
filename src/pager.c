@@ -16,6 +16,12 @@ uint64_t pager_new(pager *p, const uint8_t *node) {
     return p->ops->new(p, node);
 }
 
+uint8_t *pager_set(pager *p, uint64_t id) {
+    assert(id != 0);
+
+    return p->ops->set(p, id);
+}
+
 void pager_free(pager *p, uint64_t id) {
     assert(id != 0);
 

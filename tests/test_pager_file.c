@@ -21,6 +21,9 @@ static void test_reopened_pager_reads_written_pages(void);
 static void test_write_without_new_pages_does_nothing(void);
 static void test_write_past_first_chunk_adds_chunk(void);
 static void test_write_fails_on_closed_file(void);
+static void test_reads_set_page_before_write(void);
+static void test_set_leaves_file_unchanged_until_write(void);
+static void test_write_puts_set_page_at_its_offset(void);
 
 static int open_temp_file(void);
 static void write_page(int fd, uint64_t id, uint8_t marker);
@@ -38,6 +41,9 @@ int main(void) {
     test_write_without_new_pages_does_nothing();
     test_write_past_first_chunk_adds_chunk();
     test_write_fails_on_closed_file();
+    test_reads_set_page_before_write();
+    test_set_leaves_file_unchanged_until_write();
+    test_write_puts_set_page_at_its_offset();
 
     printf("ok\n");
     return 0;
@@ -257,6 +263,55 @@ static void test_write_fails_on_closed_file(void) {
     assert(file.pending_count == 1);
 
     file_pager_destroy(&file);
+}
+
+static void test_reads_set_page_before_write(void) {
+    int fd = open_temp_file();
+    file_pager file;
+    write_page(fd, 1, 0xAA);
+    assert(file_pager_init(&file, fd, 2) == 0);
+
+    pager_set(&file.base, 1)[BTREE_PAGE_SIZE - 1] = 0xBB;
+
+    assert(pager_get(&file.base, 1)[BTREE_PAGE_SIZE - 1] == 0xBB);
+    assert(pager_set(&file.base, 1) == pager_get(&file.base, 1));
+
+    file_pager_destroy(&file);
+    close(fd);
+}
+
+static void test_set_leaves_file_unchanged_until_write(void) {
+    int fd = open_temp_file();
+    uint8_t on_disk[BTREE_PAGE_SIZE];
+    file_pager file;
+    write_page(fd, 1, 0xAA);
+    assert(file_pager_init(&file, fd, 2) == 0);
+
+    pager_set(&file.base, 1)[BTREE_PAGE_SIZE - 1] = 0xBB;
+
+    assert(pread(fd, on_disk, BTREE_PAGE_SIZE, 1 * BTREE_PAGE_SIZE) == BTREE_PAGE_SIZE);
+    assert(on_disk[BTREE_PAGE_SIZE - 1] == 0xAA);
+
+    file_pager_destroy(&file);
+    close(fd);
+}
+
+static void test_write_puts_set_page_at_its_offset(void) {
+    int fd = open_temp_file();
+    uint8_t on_disk[BTREE_PAGE_SIZE];
+    file_pager file;
+    write_page(fd, 1, 0xAA);
+    assert(file_pager_init(&file, fd, 2) == 0);
+    pager_set(&file.base, 1)[BTREE_PAGE_SIZE - 1] = 0xBB;
+
+    assert(file_pager_write(&file) == 0);
+
+    assert(file.flushed == 2);
+    assert(pread(fd, on_disk, BTREE_PAGE_SIZE, 1 * BTREE_PAGE_SIZE) == BTREE_PAGE_SIZE);
+    assert(on_disk[BTREE_PAGE_SIZE - 1] == 0xBB);
+
+    file_pager_destroy(&file);
+    close(fd);
 }
 
 static int open_temp_file(void) {
