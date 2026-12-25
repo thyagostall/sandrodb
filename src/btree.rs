@@ -8,6 +8,13 @@ pub struct BTree {
     root: PageId,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateMode {
+    Upsert,
+    UpdateOnly,
+    InsertOnly,
+}
+
 impl BTree {
     pub fn open(root: PageId) -> BTree {
         BTree { root }
@@ -46,7 +53,13 @@ impl BTree {
         Err(Error::Corrupt)
     }
 
-    pub fn insert(&mut self, pager: &mut impl Pager, key: &[u8], val: &[u8]) -> Result<()> {
+    pub fn insert(
+        &mut self,
+        pager: &mut impl Pager,
+        key: &[u8],
+        val: &[u8],
+        mode: UpdateMode,
+    ) -> Result<bool> {
         if !key_is_valid(key) {
             return Err(Error::KeyInvalid);
         }
@@ -55,20 +68,26 @@ impl BTree {
             return Err(Error::ValInvalid);
         }
 
-        let new = insert_into(pager, self.root, key, val, 0)?;
+        let Some(new) = insert_into(pager, self.root, key, val, mode, 0)? else {
+            return Ok(false);
+        };
 
-        self.store_new_root(pager, &new)
+        self.store_new_root(pager, &new)?;
+        Ok(true)
     }
 
-    pub fn remove(&mut self, pager: &mut impl Pager, key: &[u8]) -> Result<()> {
+    pub fn remove(&mut self, pager: &mut impl Pager, key: &[u8]) -> Result<bool> {
         if !key_is_valid(key) {
             return Err(Error::KeyInvalid);
         }
 
-        let new = remove_from(pager, self.root, key, 0)?.ok_or(Error::NotFound)?;
+        let Some(new) = remove_from(pager, self.root, key, 0)? else {
+            return Ok(false);
+        };
 
         self.store_new_root(pager, &new)?;
-        self.shrink_root(pager)
+        self.shrink_root(pager)?;
+        Ok(true)
     }
 
     fn store_new_root(&mut self, pager: &mut impl Pager, new: &Node<Vec<u8>>) -> Result<()> {
@@ -122,14 +141,16 @@ fn insert_into(
     node_id: PageId,
     key: &[u8],
     val: &[u8],
+    mode: UpdateMode,
     depth: usize,
-) -> Result<Node<Vec<u8>>> {
+) -> Result<Option<Node<Vec<u8>>>> {
     let node = read(pager, node_id)?;
 
     if node.node_type() == NodeType::Leaf {
-        return Ok(match node.find_position(key) {
-            Ok(index) => Node::leaf_update(&node, index, key, val),
-            Err(index) => Node::leaf_insert(&node, index, key, val),
+        return Ok(match (node.find_position(key), mode) {
+            (Ok(_), UpdateMode::InsertOnly) | (Err(_), UpdateMode::UpdateOnly) => None,
+            (Ok(index), _) => Some(Node::leaf_update(&node, index, key, val)),
+            (Err(index), _) => Some(Node::leaf_insert(&node, index, key, val)),
         });
     }
 
@@ -140,15 +161,17 @@ fn insert_into(
     let child_index = find_child(&node, key)?;
     let child_id = node.child(child_index);
 
-    let child = insert_into(pager, child_id, key, val, depth + 1)?;
+    let Some(child) = insert_into(pager, child_id, key, val, mode, depth + 1)? else {
+        return Ok(None);
+    };
     let stored = store_split(pager, child_id, &child)?;
 
-    Ok(Node::replace_children(
+    Ok(Some(Node::replace_children(
         &read(pager, node_id)?,
         child_index,
         1,
         &child_refs(&stored),
-    ))
+    )))
 }
 
 fn store_split(
@@ -367,7 +390,8 @@ mod tests {
     fn get_should_return_not_found_for_key_before_all() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
-        tree.insert(&mut memory, b"b", b"2").unwrap();
+        tree.insert(&mut memory, b"b", b"2", UpdateMode::Upsert)
+            .unwrap();
 
         assert!(matches!(tree.get(&memory, b"a"), Err(Error::NotFound)));
     }
@@ -376,7 +400,8 @@ mod tests {
     fn get_should_return_not_found_for_key_after_all() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
-        tree.insert(&mut memory, b"b", b"2").unwrap();
+        tree.insert(&mut memory, b"b", b"2", UpdateMode::Upsert)
+            .unwrap();
 
         assert!(matches!(tree.get(&memory, b"c"), Err(Error::NotFound)));
     }
@@ -387,7 +412,7 @@ mod tests {
         let mut tree = BTree::create(&mut memory).unwrap();
 
         assert!(matches!(
-            tree.insert(&mut memory, b"", b"1"),
+            tree.insert(&mut memory, b"", b"1", UpdateMode::Upsert),
             Err(Error::KeyInvalid)
         ));
 
@@ -400,7 +425,12 @@ mod tests {
         let mut tree = BTree::create(&mut memory).unwrap();
 
         assert!(matches!(
-            tree.insert(&mut memory, &[0; MAX_KEY_SIZE + 1], b"1"),
+            tree.insert(
+                &mut memory,
+                &[0; MAX_KEY_SIZE + 1],
+                b"1",
+                UpdateMode::Upsert
+            ),
             Err(Error::KeyInvalid)
         ));
 
@@ -413,7 +443,12 @@ mod tests {
         let mut tree = BTree::create(&mut memory).unwrap();
 
         assert!(matches!(
-            tree.insert(&mut memory, b"a", &[0; MAX_VAL_SIZE + 1]),
+            tree.insert(
+                &mut memory,
+                b"a",
+                &[0; MAX_VAL_SIZE + 1],
+                UpdateMode::Upsert
+            ),
             Err(Error::ValInvalid)
         ));
 
@@ -421,11 +456,88 @@ mod tests {
     }
 
     #[test]
+    fn insert_should_skip_existing_key_in_insert_only_mode() {
+        let mut memory = MemoryPager::new();
+        let mut tree = BTree::create(&mut memory).unwrap();
+        tree.insert(&mut memory, b"a", b"1", UpdateMode::Upsert)
+            .unwrap();
+        let root = tree.root();
+
+        let written = tree
+            .insert(&mut memory, b"a", b"2", UpdateMode::InsertOnly)
+            .unwrap();
+
+        assert!(!written);
+        assert_eq!(tree.root(), root);
+        assert_tree_matches(&tree, &memory, &[Entry::new(b"a", b"1")]);
+    }
+
+    #[test]
+    fn insert_should_skip_missing_key_in_update_only_mode() {
+        let mut memory = MemoryPager::new();
+        let mut tree = BTree::create(&mut memory).unwrap();
+        let root = tree.root();
+
+        let written = tree
+            .insert(&mut memory, b"a", b"1", UpdateMode::UpdateOnly)
+            .unwrap();
+
+        assert!(!written);
+        assert_eq!(tree.root(), root);
+        assert_tree_empty(&tree, &memory);
+    }
+
+    #[test]
+    fn insert_should_skip_missing_key_in_update_only_mode_in_deep_tree() {
+        let mut memory = MemoryPager::new();
+        let mut tree = BTree::create(&mut memory).unwrap();
+        let numbered = insert_numbered(&mut tree, &mut memory);
+        let root = tree.root();
+
+        let written = tree
+            .insert(&mut memory, b"key00500x", b"1", UpdateMode::UpdateOnly)
+            .unwrap();
+
+        assert!(!written);
+        assert_eq!(tree.root(), root);
+        assert_tree_matches(&tree, &memory, &numbered);
+    }
+
+    #[test]
+    fn insert_should_add_missing_key_in_insert_only_mode() {
+        let mut memory = MemoryPager::new();
+        let mut tree = BTree::create(&mut memory).unwrap();
+
+        let written = tree
+            .insert(&mut memory, b"a", b"1", UpdateMode::InsertOnly)
+            .unwrap();
+
+        assert!(written);
+        assert_get(&tree, &memory, "a", "1");
+    }
+
+    #[test]
+    fn insert_should_update_existing_key_in_update_only_mode() {
+        let mut memory = MemoryPager::new();
+        let mut tree = BTree::create(&mut memory).unwrap();
+        tree.insert(&mut memory, b"a", b"1", UpdateMode::Upsert)
+            .unwrap();
+
+        let written = tree
+            .insert(&mut memory, b"a", b"2", UpdateMode::UpdateOnly)
+            .unwrap();
+
+        assert!(written);
+        assert_get(&tree, &memory, "a", "2");
+    }
+
+    #[test]
     fn insert_should_store_first_key() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
 
-        tree.insert(&mut memory, b"a", b"1").unwrap();
+        tree.insert(&mut memory, b"a", b"1", UpdateMode::Upsert)
+            .unwrap();
 
         assert_get(&tree, &memory, "a", "1");
     }
@@ -435,9 +547,12 @@ mod tests {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
 
-        tree.insert(&mut memory, b"b", b"2").unwrap();
-        tree.insert(&mut memory, b"a", b"1").unwrap();
-        tree.insert(&mut memory, b"c", b"3").unwrap();
+        tree.insert(&mut memory, b"b", b"2", UpdateMode::Upsert)
+            .unwrap();
+        tree.insert(&mut memory, b"a", b"1", UpdateMode::Upsert)
+            .unwrap();
+        tree.insert(&mut memory, b"c", b"3", UpdateMode::Upsert)
+            .unwrap();
 
         assert_get(&tree, &memory, "a", "1");
         assert_get(&tree, &memory, "b", "2");
@@ -448,9 +563,11 @@ mod tests {
     fn insert_should_update_existing_key() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
-        tree.insert(&mut memory, b"a", b"1").unwrap();
+        tree.insert(&mut memory, b"a", b"1", UpdateMode::Upsert)
+            .unwrap();
 
-        tree.insert(&mut memory, b"a", b"updated").unwrap();
+        tree.insert(&mut memory, b"a", b"updated", UpdateMode::Upsert)
+            .unwrap();
 
         assert_get(&tree, &memory, "a", "updated");
     }
@@ -459,9 +576,11 @@ mod tests {
     fn insert_should_not_duplicate_existing_key() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
-        tree.insert(&mut memory, b"a", b"1").unwrap();
+        tree.insert(&mut memory, b"a", b"1", UpdateMode::Upsert)
+            .unwrap();
 
-        tree.insert(&mut memory, b"a", b"updated").unwrap();
+        tree.insert(&mut memory, b"a", b"updated", UpdateMode::Upsert)
+            .unwrap();
 
         assert_eq!(read(&memory, tree.root).unwrap().key_count(), 2);
     }
@@ -472,7 +591,8 @@ mod tests {
         let mut tree = BTree::create(&mut memory).unwrap();
         let entry = Entry::new(&long_key(1), val_of_size(MAX_VAL_SIZE));
 
-        tree.insert(&mut memory, &entry.key, &entry.val).unwrap();
+        tree.insert(&mut memory, &entry.key, &entry.val, UpdateMode::Upsert)
+            .unwrap();
 
         assert_tree_matches(&tree, &memory, &[entry]);
     }
@@ -487,6 +607,7 @@ mod tests {
                 &mut memory,
                 format!("big{i:02}").as_bytes(),
                 val_of_size(MAX_VAL_SIZE),
+                UpdateMode::Upsert,
             )
             .unwrap();
         }
@@ -509,14 +630,17 @@ mod tests {
         ];
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
-        tree.insert(&mut memory, b"a", val_of_size(2000)).unwrap();
-        tree.insert(&mut memory, b"b", val_of_size(10)).unwrap();
+        tree.insert(&mut memory, b"a", val_of_size(2000), UpdateMode::Upsert)
+            .unwrap();
+        tree.insert(&mut memory, b"b", val_of_size(10), UpdateMode::Upsert)
+            .unwrap();
         assert_eq!(
             read(&memory, tree.root).unwrap().node_type(),
             NodeType::Leaf
         );
 
-        tree.insert(&mut memory, b"b", val_of_size(3000)).unwrap();
+        tree.insert(&mut memory, b"b", val_of_size(3000), UpdateMode::Upsert)
+            .unwrap();
 
         assert_eq!(
             read(&memory, tree.root).unwrap().node_type(),
@@ -534,10 +658,13 @@ mod tests {
         ];
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
-        tree.insert(&mut memory, b"a", val_of_size(2000)).unwrap();
-        tree.insert(&mut memory, b"c", val_of_size(2000)).unwrap();
+        tree.insert(&mut memory, b"a", val_of_size(2000), UpdateMode::Upsert)
+            .unwrap();
+        tree.insert(&mut memory, b"c", val_of_size(2000), UpdateMode::Upsert)
+            .unwrap();
 
-        tree.insert(&mut memory, b"b", val_of_size(3000)).unwrap();
+        tree.insert(&mut memory, b"b", val_of_size(3000), UpdateMode::Upsert)
+            .unwrap();
 
         let root = read(&memory, tree.root).unwrap();
         assert_eq!(root.node_type(), NodeType::Internal);
@@ -608,56 +735,64 @@ mod tests {
     }
 
     #[test]
-    fn remove_should_return_not_found_for_missing_key() {
+    fn remove_should_return_false_for_missing_key() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
-        tree.insert(&mut memory, b"a", b"1").unwrap();
+        tree.insert(&mut memory, b"a", b"1", UpdateMode::Upsert)
+            .unwrap();
 
-        assert!(matches!(
-            tree.remove(&mut memory, b"z"),
-            Err(Error::NotFound)
-        ));
+        assert!(!tree.remove(&mut memory, b"z").unwrap());
 
         assert_tree_matches(&tree, &memory, &[Entry::new(b"a", b"1")]);
     }
 
     #[test]
-    fn remove_should_return_not_found_for_key_between_keys_in_deep_tree() {
+    fn remove_should_return_false_for_key_between_keys_in_deep_tree() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
         let numbered = insert_numbered(&mut tree, &mut memory);
         assert!(tree_height(&tree, &memory) >= 2);
 
-        assert!(matches!(
-            tree.remove(&mut memory, b"key00500x"),
-            Err(Error::NotFound)
-        ));
+        assert!(!tree.remove(&mut memory, b"key00500x").unwrap());
 
         assert_tree_matches(&tree, &memory, &numbered);
     }
 
     #[test]
-    fn remove_should_return_not_found_for_key_after_all_in_deep_tree() {
+    fn remove_should_return_false_for_key_after_all_in_deep_tree() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
         let numbered = insert_numbered(&mut tree, &mut memory);
         assert!(tree_height(&tree, &memory) >= 2);
 
-        assert!(matches!(
-            tree.remove(&mut memory, b"zzz"),
-            Err(Error::NotFound)
-        ));
+        assert!(!tree.remove(&mut memory, b"zzz").unwrap());
 
         assert_tree_matches(&tree, &memory, &numbered);
+    }
+
+    #[test]
+    fn remove_should_return_true_for_existing_key() {
+        let mut memory = MemoryPager::new();
+        let mut tree = BTree::create(&mut memory).unwrap();
+        tree.insert(&mut memory, b"a", b"1", UpdateMode::Upsert)
+            .unwrap();
+
+        let removed = tree.remove(&mut memory, b"a").unwrap();
+
+        assert!(removed);
+        assert_tree_empty(&tree, &memory);
     }
 
     #[test]
     fn remove_should_remove_only_given_key() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
-        tree.insert(&mut memory, b"a", b"1").unwrap();
-        tree.insert(&mut memory, b"b", b"2").unwrap();
-        tree.insert(&mut memory, b"c", b"3").unwrap();
+        tree.insert(&mut memory, b"a", b"1", UpdateMode::Upsert)
+            .unwrap();
+        tree.insert(&mut memory, b"b", b"2", UpdateMode::Upsert)
+            .unwrap();
+        tree.insert(&mut memory, b"c", b"3", UpdateMode::Upsert)
+            .unwrap();
 
         tree.remove(&mut memory, b"b").unwrap();
 
@@ -693,8 +828,13 @@ mod tests {
         let numbered = insert_numbered(&mut tree, &mut memory);
         tree.remove(&mut memory, &numbered[1000].key).unwrap();
 
-        tree.insert(&mut memory, &numbered[1000].key, &numbered[1000].val)
-            .unwrap();
+        tree.insert(
+            &mut memory,
+            &numbered[1000].key,
+            &numbered[1000].val,
+            UpdateMode::Upsert,
+        )
+        .unwrap();
 
         assert_tree_matches(&tree, &memory, &numbered);
     }
@@ -919,7 +1059,8 @@ mod tests {
             .collect();
 
         for entry in &numbered {
-            tree.insert(memory, &entry.key, &entry.val).unwrap();
+            tree.insert(memory, &entry.key, &entry.val, UpdateMode::Upsert)
+                .unwrap();
         }
 
         numbered
@@ -929,7 +1070,8 @@ mod tests {
         let long_entries: Vec<Entry> = (0..LONG).map(|i| Entry::new(&long_key(i), b"")).collect();
 
         for entry in &long_entries {
-            tree.insert(memory, &entry.key, &entry.val).unwrap();
+            tree.insert(memory, &entry.key, &entry.val, UpdateMode::Upsert)
+                .unwrap();
         }
 
         long_entries

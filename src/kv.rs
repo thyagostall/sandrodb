@@ -3,7 +3,7 @@ use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
-use crate::btree::BTree;
+use crate::btree::{BTree, UpdateMode};
 use crate::error::{Error, Result};
 use crate::free_list::FreeList;
 use crate::pager::file::FilePager;
@@ -62,18 +62,19 @@ impl Kv {
         self.tree.get(&self.pager, key)
     }
 
-    pub fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<()> {
+    pub fn insert(&mut self, key: &[u8], val: &[u8], mode: UpdateMode) -> Result<bool> {
         let before = self.current_meta();
         let inserted = self.tree.insert(
             &mut RecyclePager::new(&mut self.pager, &mut self.free),
             key,
             val,
+            mode,
         );
 
         self.commit_or_revert(before, inserted)
     }
 
-    pub fn remove(&mut self, key: &[u8]) -> Result<()> {
+    pub fn remove(&mut self, key: &[u8]) -> Result<bool> {
         let before = self.current_meta();
         let removed = self
             .tree
@@ -90,10 +91,17 @@ impl Kv {
         }
     }
 
-    fn commit_or_revert(&mut self, before: Meta, update: Result<()>) -> Result<()> {
-        if let Err(error) = update {
-            self.revert(before);
-            return Err(error);
+    fn commit_or_revert(&mut self, before: Meta, update: Result<bool>) -> Result<bool> {
+        let changed = match update {
+            Ok(changed) => changed,
+            Err(error) => {
+                self.revert(before);
+                return Err(error);
+            }
+        };
+
+        if !changed {
+            return Ok(false);
         }
 
         if self.failed {
@@ -112,7 +120,7 @@ impl Kv {
         }
 
         self.free.set_max_seq();
-        Ok(())
+        Ok(true)
     }
 
     fn revert(&mut self, before: Meta) {
@@ -224,7 +232,7 @@ mod tests {
     fn get_should_fail_on_corrupt_page() {
         let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
-        db.insert(b"a", b"1").unwrap();
+        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
         let root = db.tree.root();
         drop(db);
         corrupt_page(&path, root);
@@ -239,8 +247,24 @@ mod tests {
         let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
 
-        db.insert(b"a", b"1").unwrap();
+        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
 
+        assert_kv_get(&db, "a", "1");
+    }
+
+    #[test]
+    fn insert_should_skip_commit_when_nothing_changes() {
+        let path = temp_path();
+        let mut db = Kv::open(&path).unwrap();
+        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
+        let meta_before = db.current_meta().encode();
+        let size_before = file_size(&db);
+
+        let written = db.insert(b"a", b"2", UpdateMode::InsertOnly).unwrap();
+
+        assert!(!written);
+        assert_eq!(db.current_meta().encode(), meta_before);
+        assert_eq!(file_size(&db), size_before);
         assert_kv_get(&db, "a", "1");
     }
 
@@ -248,15 +272,18 @@ mod tests {
     fn insert_should_keep_state_when_free_list_is_corrupt() {
         let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
-        db.insert(b"a", b"1").unwrap();
-        db.insert(b"a", b"2").unwrap();
+        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
+        db.insert(b"a", b"2", UpdateMode::Upsert).unwrap();
         let [head_page, head_seq, ..] = db.free.to_disk();
         drop(db);
         zero_free_list_item(&path, PageId::new(head_page), head_seq);
         let mut db = Kv::open(&path).unwrap();
         let before = db.current_meta().encode();
 
-        assert!(matches!(db.insert(b"b", b"2"), Err(Error::Corrupt)));
+        assert!(matches!(
+            db.insert(b"b", b"2", UpdateMode::Upsert),
+            Err(Error::Corrupt)
+        ));
 
         assert_eq!(db.current_meta().encode(), before);
     }
@@ -266,15 +293,18 @@ mod tests {
         let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
 
-        assert!(matches!(db.insert(b"", b"1"), Err(Error::KeyInvalid)));
+        assert!(matches!(
+            db.insert(b"", b"1", UpdateMode::Upsert),
+            Err(Error::KeyInvalid)
+        ));
     }
 
     #[test]
     fn insert_should_persist_value() {
         let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
-        db.insert(b"a", b"1").unwrap();
-        db.insert(b"b", b"2").unwrap();
+        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
+        db.insert(b"b", b"2", UpdateMode::Upsert).unwrap();
         drop(db);
 
         let db = Kv::open(&path).unwrap();
@@ -292,6 +322,7 @@ mod tests {
             db.insert(
                 format!("key{i:05}").as_bytes(),
                 format!("val{i:05}").as_bytes(),
+                UpdateMode::Upsert,
             )
             .unwrap();
         }
@@ -311,7 +342,7 @@ mod tests {
         let mut db = Kv::open(&path).unwrap();
         let mut meta = [0; META_SIZE];
 
-        db.insert(b"a", b"1").unwrap();
+        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
 
         db.pager.file().read_exact_at(&mut meta, 0).unwrap();
         let fields: Vec<u64> = meta
@@ -335,10 +366,13 @@ mod tests {
     fn insert_should_keep_old_value_on_failure() {
         let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
-        db.insert(b"a", b"1").unwrap();
+        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
         let saved_fd = vassourate_writes(&db, &path);
 
-        assert!(matches!(db.insert(b"a", b"2"), Err(Error::Io(_))));
+        assert!(matches!(
+            db.insert(b"a", b"2", UpdateMode::Upsert),
+            Err(Error::Io(_))
+        ));
 
         assert_kv_get(&db, "a", "1");
 
@@ -349,11 +383,14 @@ mod tests {
     fn insert_should_not_persist_failed_value() {
         let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
-        db.insert(b"a", b"1").unwrap();
+        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
         let saved_fd = vassourate_writes(&db, &path);
-        assert!(matches!(db.insert(b"b", b"2"), Err(Error::Io(_))));
+        assert!(matches!(
+            db.insert(b"b", b"2", UpdateMode::Upsert),
+            Err(Error::Io(_))
+        ));
         unvassourate_writes(&db, saved_fd);
-        db.insert(b"c", b"3").unwrap();
+        db.insert(b"c", b"3", UpdateMode::Upsert).unwrap();
         drop(db);
 
         let db = Kv::open(&path).unwrap();
@@ -367,12 +404,15 @@ mod tests {
     fn insert_should_work_after_failure_clears() {
         let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
-        db.insert(b"a", b"1").unwrap();
+        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
         let saved_fd = vassourate_writes(&db, &path);
-        assert!(matches!(db.insert(b"a", b"2"), Err(Error::Io(_))));
+        assert!(matches!(
+            db.insert(b"a", b"2", UpdateMode::Upsert),
+            Err(Error::Io(_))
+        ));
         unvassourate_writes(&db, saved_fd);
 
-        db.insert(b"a", b"2").unwrap();
+        db.insert(b"a", b"2", UpdateMode::Upsert).unwrap();
 
         assert_kv_get(&db, "a", "2");
     }
@@ -386,7 +426,10 @@ mod tests {
         let before = db.free;
         let saved_fd = vassourate_writes(&db, &path);
 
-        assert!(matches!(db.insert(b"key00000", b"new"), Err(Error::Io(_))));
+        assert!(matches!(
+            db.insert(b"key00000", b"new", UpdateMode::Upsert),
+            Err(Error::Io(_))
+        ));
 
         assert_eq!(db.free, before);
 
@@ -477,6 +520,18 @@ mod tests {
     }
 
     #[test]
+    fn remove_should_return_false_for_missing_key() {
+        let path = temp_path();
+        let mut db = Kv::open(&path).unwrap();
+        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
+
+        let removed = db.remove(b"z").unwrap();
+
+        assert!(!removed);
+        assert_kv_get(&db, "a", "1");
+    }
+
+    #[test]
     fn remove_should_reject_invalid_key() {
         let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
@@ -488,8 +543,8 @@ mod tests {
     fn remove_should_persist_removal() {
         let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
-        db.insert(b"a", b"1").unwrap();
-        db.insert(b"b", b"2").unwrap();
+        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
+        db.insert(b"b", b"2", UpdateMode::Upsert).unwrap();
         db.remove(b"a").unwrap();
         drop(db);
 
@@ -503,7 +558,7 @@ mod tests {
     fn remove_should_leave_empty_database_when_all_keys_removed() {
         let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
-        db.insert(b"a", b"1").unwrap();
+        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
         db.remove(b"a").unwrap();
         drop(db);
 
@@ -577,6 +632,7 @@ mod tests {
             db.insert(
                 format!("key{i:05}").as_bytes(),
                 format!("r{round}-{i:05}").as_bytes(),
+                UpdateMode::Upsert,
             )
             .unwrap();
         }
