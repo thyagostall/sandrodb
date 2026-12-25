@@ -148,10 +148,23 @@ impl TableDef {
     }
 
     pub fn encode_key(&self, primary_key_values: &[Value]) -> Vec<u8> {
-        let mut key = self.prefix.to_be_bytes().to_vec();
+        let mut key = self.encode_start_key();
 
         key.extend(self.encode_values(primary_key_values));
         key
+    }
+
+    pub fn encode_start_key(&self) -> Vec<u8> {
+        self.prefix.to_be_bytes().to_vec()
+    }
+
+    pub fn encode_end_key(&self) -> Vec<u8> {
+        let next_prefix = self
+            .prefix
+            .checked_add(1)
+            .expect("table prefixes stay below u32::MAX");
+
+        next_prefix.to_be_bytes().to_vec()
     }
 
     pub fn decode_key(&self, key: &[u8]) -> Result<Vec<Value>> {
@@ -471,6 +484,23 @@ mod tests {
     }
 
     #[test]
+    fn encode_end_key_should_sort_after_every_key_of_table() {
+        let table = build_table();
+        let largest_key = table.encode_key(&[Value::Bytes(vec![0xff; 100]), build_int64(i64::MAX)]);
+
+        assert!(largest_key < table.encode_end_key());
+    }
+
+    #[test]
+    fn encode_end_key_should_sort_before_keys_of_next_table() {
+        let table = build_table();
+        let next_table = build_table().with_prefix(table.prefix() + 1);
+        let smallest_next_key = next_table.encode_key(&[build_bytes(""), build_int64(i64::MIN)]);
+
+        assert!(table.encode_end_key() <= smallest_next_key);
+    }
+
+    #[test]
     fn encode_key_should_start_with_big_endian_prefix() {
         let table = build_table();
 
@@ -548,6 +578,14 @@ mod tests {
 
         assert_eq!(key, table.encode_key(&row_values[..2]));
         assert_eq!(encoded, table.encode_values(&row_values[2..]));
+    }
+
+    #[test]
+    fn encode_start_key_should_sort_before_every_key_of_table() {
+        let table = build_table();
+        let smallest_key = table.encode_key(&[build_bytes(""), build_int64(i64::MIN)]);
+
+        assert!(table.encode_start_key() < smallest_key);
     }
 
     #[test]

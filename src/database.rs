@@ -1,8 +1,10 @@
+use std::ops::Bound;
 use std::path::Path;
 
-use crate::btree::UpdateMode;
+use crate::btree::{BTreeCursor, Comparison, UpdateMode};
 use crate::error::{Error, Result};
 use crate::kv::Kv;
+use crate::pager::file::FilePager;
 use crate::table::{Column, Record, TableDef, Value, ValueType};
 
 const META_PREFIX: u32 = 1;
@@ -13,6 +15,21 @@ const NEXT_PREFIX_KEY: &[u8] = b"next_prefix";
 
 pub struct Database {
     kv: Kv,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Ascending,
+    Descending,
+}
+
+pub struct Scanner<'a> {
+    cursor: BTreeCursor<'a, FilePager>,
+    table_def: TableDef,
+    direction: Direction,
+    stop_key: Bound<Vec<u8>>,
+    has_started: bool,
+    is_finished: bool,
 }
 
 impl Database {
@@ -63,6 +80,44 @@ impl Database {
 
     pub fn get(&self, table: &str, primary_key: &Record) -> Result<Option<Record>> {
         read_row(&self.kv, &self.load_table_def(table)?, primary_key)
+    }
+
+    pub fn scan(
+        &self,
+        table: &str,
+        low: Bound<&Record>,
+        high: Bound<&Record>,
+        direction: Direction,
+    ) -> Result<Scanner<'_>> {
+        let table_def = self.load_table_def(table)?;
+        let low_key = encode_bound_key(&table_def, low)?;
+        let high_key = encode_bound_key(&table_def, high)?;
+
+        let (start_key, comparison, stop_key) = match direction {
+            Direction::Ascending => match low_key {
+                Bound::Included(key) => (key, Comparison::GreaterEqual, high_key),
+                Bound::Excluded(key) => (key, Comparison::Greater, high_key),
+                Bound::Unbounded => (
+                    table_def.encode_start_key(),
+                    Comparison::GreaterEqual,
+                    high_key,
+                ),
+            },
+            Direction::Descending => match high_key {
+                Bound::Included(key) => (key, Comparison::LessEqual, low_key),
+                Bound::Excluded(key) => (key, Comparison::Less, low_key),
+                Bound::Unbounded => (table_def.encode_end_key(), Comparison::Less, low_key),
+            },
+        };
+
+        Ok(Scanner {
+            cursor: self.kv.seek(&start_key, comparison)?,
+            table_def,
+            direction,
+            stop_key,
+            has_started: false,
+            is_finished: false,
+        })
     }
 
     pub fn insert(&mut self, table: &str, row: Record) -> Result<bool> {
@@ -141,6 +196,20 @@ fn read_row(kv: &Kv, table_def: &TableDef, primary_key: &Record) -> Result<Optio
     table_def.decode_row(primary_key_values, encoded).map(Some)
 }
 
+fn encode_bound_key(table_def: &TableDef, bound: Bound<&Record>) -> Result<Bound<Vec<u8>>> {
+    let encode_primary_key = |primary_key| {
+        table_def
+            .extract_primary_key_values(primary_key)
+            .map(|primary_key_values| table_def.encode_key(&primary_key_values))
+    };
+
+    Ok(match bound {
+        Bound::Included(primary_key) => Bound::Included(encode_primary_key(primary_key)?),
+        Bound::Excluded(primary_key) => Bound::Excluded(encode_primary_key(primary_key)?),
+        Bound::Unbounded => Bound::Unbounded,
+    })
+}
+
 fn write_row(kv: &mut Kv, table_def: &TableDef, row: Record, mode: UpdateMode) -> Result<bool> {
     let (key, encoded) = table_def.encode_row(&table_def.extract_row_values(&row)?);
 
@@ -171,8 +240,73 @@ fn build_internal_table_def(
         .with_prefix(prefix)
 }
 
+impl Scanner<'_> {
+    fn is_in_range(&self, key: &[u8]) -> bool {
+        if !key.starts_with(&self.table_def.encode_start_key()) {
+            return false;
+        }
+
+        match (&self.stop_key, self.direction) {
+            (Bound::Unbounded, _) => true,
+            (Bound::Included(stop_key), Direction::Ascending) => key <= stop_key.as_slice(),
+            (Bound::Excluded(stop_key), Direction::Ascending) => key < stop_key.as_slice(),
+            (Bound::Included(stop_key), Direction::Descending) => key >= stop_key.as_slice(),
+            (Bound::Excluded(stop_key), Direction::Descending) => key > stop_key.as_slice(),
+        }
+    }
+
+    fn move_cursor(&mut self) -> Result<()> {
+        match self.direction {
+            Direction::Ascending => self.cursor.move_next(),
+            Direction::Descending => self.cursor.move_prev(),
+        }
+    }
+
+    fn read_current_row(&mut self) -> Result<Option<Record>> {
+        if self.has_started {
+            self.move_cursor()?;
+        }
+
+        self.has_started = true;
+
+        let Some((key, encoded)) = self.cursor.current() else {
+            return Ok(None);
+        };
+
+        if !self.is_in_range(key) {
+            return Ok(None);
+        }
+
+        let primary_key_values = self.table_def.decode_key(key)?;
+
+        self.table_def
+            .decode_row(primary_key_values, encoded)
+            .map(Some)
+    }
+}
+
+impl Iterator for Scanner<'_> {
+    type Item = Result<Record>;
+
+    fn next(&mut self) -> Option<Result<Record>> {
+        if self.is_finished {
+            return None;
+        }
+
+        let row = self.read_current_row().transpose();
+
+        if !matches!(row, Some(Ok(_))) {
+            self.is_finished = true;
+        }
+
+        row
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+
     use super::*;
     use crate::test_helpers::temp_path;
 
@@ -383,6 +517,223 @@ mod tests {
     }
 
     #[test]
+    fn scan_should_fail_for_unknown_table() {
+        let path = temp_path();
+        let db = Database::open(&path).unwrap();
+
+        let scanned = db.scan("users", Unbounded, Unbounded, Direction::Ascending);
+
+        assert!(matches!(scanned, Err(Error::TableNotFound(table)) if table == "users"));
+    }
+
+    #[test]
+    fn scan_should_reject_bound_without_primary_key() {
+        let path = temp_path();
+        let db = open_database_with_users(&path);
+
+        let scanned = db.scan(
+            "users",
+            Included(&Record::new()),
+            Unbounded,
+            Direction::Ascending,
+        );
+
+        assert!(matches!(scanned, Err(Error::MissingColumn(column)) if column == "name"));
+    }
+
+    #[test]
+    fn scan_should_return_nothing_for_empty_table() {
+        let path = temp_path();
+        let db = open_database_with_users(&path);
+
+        let scanner = db
+            .scan("users", Unbounded, Unbounded, Direction::Ascending)
+            .unwrap();
+
+        assert!(collect_user_names(scanner).is_empty());
+    }
+
+    #[test]
+    fn scan_should_return_nothing_when_low_is_above_high() {
+        let path = temp_path();
+        let db = open_database_with_five_users(&path);
+
+        let scanner = db
+            .scan(
+                "users",
+                Included(&build_user_primary_key("d")),
+                Included(&build_user_primary_key("b")),
+                Direction::Ascending,
+            )
+            .unwrap();
+
+        assert!(collect_user_names(scanner).is_empty());
+    }
+
+    #[test]
+    fn scan_should_return_full_rows() {
+        let path = temp_path();
+        let db = open_database_with_five_users(&path);
+
+        let mut scanner = db
+            .scan(
+                "users",
+                Included(&build_user_primary_key("c")),
+                Unbounded,
+                Direction::Ascending,
+            )
+            .unwrap();
+
+        assert_eq!(scanner.next().unwrap().unwrap(), build_user_row("c", 3));
+    }
+
+    #[test]
+    fn scan_should_return_all_rows_ascending() {
+        let path = temp_path();
+        let db = open_database_with_five_users(&path);
+
+        let scanner = db
+            .scan("users", Unbounded, Unbounded, Direction::Ascending)
+            .unwrap();
+
+        assert_eq!(collect_user_names(scanner), ["a", "b", "c", "d", "e"]);
+    }
+
+    #[test]
+    fn scan_should_return_all_rows_descending() {
+        let path = temp_path();
+        let db = open_database_with_five_users(&path);
+
+        let scanner = db
+            .scan("users", Unbounded, Unbounded, Direction::Descending)
+            .unwrap();
+
+        assert_eq!(collect_user_names(scanner), ["e", "d", "c", "b", "a"]);
+    }
+
+    #[test]
+    fn scan_should_include_low_bound_ascending() {
+        assert_eq!(
+            scan_five_users(Included("b"), Unbounded, Direction::Ascending),
+            ["b", "c", "d", "e"]
+        );
+    }
+
+    #[test]
+    fn scan_should_exclude_low_bound_ascending() {
+        assert_eq!(
+            scan_five_users(Excluded("b"), Unbounded, Direction::Ascending),
+            ["c", "d", "e"]
+        );
+    }
+
+    #[test]
+    fn scan_should_include_high_bound_ascending() {
+        assert_eq!(
+            scan_five_users(Unbounded, Included("d"), Direction::Ascending),
+            ["a", "b", "c", "d"]
+        );
+    }
+
+    #[test]
+    fn scan_should_exclude_high_bound_ascending() {
+        assert_eq!(
+            scan_five_users(Unbounded, Excluded("d"), Direction::Ascending),
+            ["a", "b", "c"]
+        );
+    }
+
+    #[test]
+    fn scan_should_include_low_bound_descending() {
+        assert_eq!(
+            scan_five_users(Included("b"), Unbounded, Direction::Descending),
+            ["e", "d", "c", "b"]
+        );
+    }
+
+    #[test]
+    fn scan_should_exclude_low_bound_descending() {
+        assert_eq!(
+            scan_five_users(Excluded("b"), Unbounded, Direction::Descending),
+            ["e", "d", "c"]
+        );
+    }
+
+    #[test]
+    fn scan_should_include_high_bound_descending() {
+        assert_eq!(
+            scan_five_users(Unbounded, Included("d"), Direction::Descending),
+            ["d", "c", "b", "a"]
+        );
+    }
+
+    #[test]
+    fn scan_should_exclude_high_bound_descending() {
+        assert_eq!(
+            scan_five_users(Unbounded, Excluded("d"), Direction::Descending),
+            ["c", "b", "a"]
+        );
+    }
+
+    #[test]
+    fn scan_should_accept_bounds_missing_from_table() {
+        assert_eq!(
+            scan_five_users(Included("bb"), Included("dd"), Direction::Ascending),
+            ["c", "d"]
+        );
+    }
+
+    #[test]
+    fn scan_should_skip_rows_of_next_table_ascending() {
+        let path = temp_path();
+        let mut db = open_database_with_five_users(&path);
+        db.create_table(build_users_table_def("admins")).unwrap();
+        db.insert("admins", build_user_row("a", 1)).unwrap();
+
+        let scanner = db
+            .scan("users", Unbounded, Unbounded, Direction::Ascending)
+            .unwrap();
+
+        assert_eq!(collect_user_names(scanner), ["a", "b", "c", "d", "e"]);
+    }
+
+    #[test]
+    fn scan_should_skip_rows_of_previous_table_descending() {
+        let path = temp_path();
+        let mut db = open_database_with_five_users(&path);
+        db.create_table(build_users_table_def("admins")).unwrap();
+        db.insert("admins", build_user_row("z", 1)).unwrap();
+
+        let scanner = db
+            .scan("admins", Unbounded, Unbounded, Direction::Descending)
+            .unwrap();
+
+        assert_eq!(collect_user_names(scanner), ["z"]);
+    }
+
+    #[test]
+    fn scan_should_order_int64_primary_keys_by_value() {
+        let path = temp_path();
+        let mut db = Database::open(&path).unwrap();
+        let columns = vec![Column::new("id", ValueType::Int64)];
+        db.create_table(TableDef::new("ids", columns, 1).unwrap())
+            .unwrap();
+
+        for id in [256, -1, 1, i64::MIN, 0, i64::MAX, -256] {
+            db.insert("ids", Record::new().add_int64("id", id)).unwrap();
+        }
+
+        let ids: Vec<Value> = db
+            .scan("ids", Unbounded, Unbounded, Direction::Ascending)
+            .unwrap()
+            .map(|row| row.unwrap().get("id").unwrap().clone())
+            .collect();
+
+        let expected = [i64::MIN, -256, -1, 0, 1, 256, i64::MAX].map(Value::Int64);
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
     fn update_should_skip_missing_row() {
         let path = temp_path();
         let mut db = open_database_with_users(&path);
@@ -445,6 +796,43 @@ mod tests {
 
         db.create_table(build_users_table_def("users")).unwrap();
         db
+    }
+
+    fn open_database_with_five_users(path: &Path) -> Database {
+        let mut db = open_database_with_users(path);
+
+        for (name, age) in [("c", 3), ("a", 1), ("e", 5), ("b", 2), ("d", 4)] {
+            db.insert("users", build_user_row(name, age)).unwrap();
+        }
+
+        db
+    }
+
+    fn scan_five_users(low: Bound<&str>, high: Bound<&str>, direction: Direction) -> Vec<String> {
+        let path = temp_path();
+        let db = open_database_with_five_users(&path);
+        let low_primary_key = low.map(build_user_primary_key);
+        let high_primary_key = high.map(build_user_primary_key);
+
+        let scanner = db
+            .scan(
+                "users",
+                low_primary_key.as_ref(),
+                high_primary_key.as_ref(),
+                direction,
+            )
+            .unwrap();
+
+        collect_user_names(scanner)
+    }
+
+    fn collect_user_names(scanner: Scanner) -> Vec<String> {
+        scanner
+            .map(|row| match row.unwrap().get("name") {
+                Some(Value::Bytes(name)) => String::from_utf8(name.clone()).unwrap(),
+                _ => panic!("user rows have a name"),
+            })
+            .collect()
     }
 
     fn build_users_table_def(name: &str) -> TableDef {

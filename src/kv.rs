@@ -3,7 +3,7 @@ use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
-use crate::btree::{BTree, UpdateMode};
+use crate::btree::{BTree, BTreeCursor, Comparison, UpdateMode};
 use crate::error::{Error, Result};
 use crate::free_list::FreeList;
 use crate::pager::file::FilePager;
@@ -60,6 +60,10 @@ impl Kv {
 
     pub fn get(&self, key: &[u8]) -> Result<Option<&[u8]>> {
         self.tree.get(&self.pager, key)
+    }
+
+    pub fn seek(&self, key: &[u8], comparison: Comparison) -> Result<BTreeCursor<'_, FilePager>> {
+        self.tree.seek(&self.pager, key, comparison)
     }
 
     pub fn insert(&mut self, key: &[u8], val: &[u8], mode: UpdateMode) -> Result<bool> {
@@ -250,6 +254,20 @@ mod tests {
         db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
 
         assert_kv_get(&db, "a", "1");
+    }
+
+    #[test]
+    fn seek_should_find_next_key_after_reopen() {
+        let path = temp_path();
+        let mut kv = Kv::open(&path).unwrap();
+        kv.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
+        kv.insert(b"c", b"3", UpdateMode::Upsert).unwrap();
+        drop(kv);
+        let kv = Kv::open(&path).unwrap();
+
+        let cursor = kv.seek(b"b", Comparison::GreaterEqual).unwrap();
+
+        assert_eq!(cursor.current(), Some((&b"c"[..], &b"3"[..])));
     }
 
     #[test]
