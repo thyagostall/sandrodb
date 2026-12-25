@@ -8,6 +8,11 @@ pub enum Error {
     ValInvalid,
     BadFile,
     Corrupt,
+    InvalidSchema(String),
+    MissingColumn(String),
+    ExtraColumn(String),
+    DuplicateColumn(String),
+    WrongType(String),
     Io(io::Error),
 }
 
@@ -21,6 +26,11 @@ impl fmt::Display for Error {
             Error::ValInvalid => write!(f, "value is too long"),
             Error::BadFile => write!(f, "file is not a SandroDB database"),
             Error::Corrupt => write!(f, "database page is corrupt"),
+            Error::InvalidSchema(reason) => write!(f, "invalid table definition: {reason}"),
+            Error::MissingColumn(column) => write!(f, "missing column {column}"),
+            Error::ExtraColumn(column) => write!(f, "extra column {column}"),
+            Error::DuplicateColumn(column) => write!(f, "column {column} given twice"),
+            Error::WrongType(column) => write!(f, "wrong type for column {column}"),
             Error::Io(error) => write!(f, "I/O error: {error}"),
         }
     }
