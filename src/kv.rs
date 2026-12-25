@@ -58,7 +58,7 @@ impl Kv {
         })
     }
 
-    pub fn get(&self, key: &[u8]) -> Result<&[u8]> {
+    pub fn get(&self, key: &[u8]) -> Result<Option<&[u8]>> {
         self.tree.get(&self.pager, key)
     }
 
@@ -396,7 +396,7 @@ mod tests {
         let db = Kv::open(&path).unwrap();
 
         assert_kv_get(&db, "a", "1");
-        assert!(matches!(db.get(b"b"), Err(Error::NotFound)));
+        assert_eq!(db.get(b"b").unwrap(), None);
         assert_kv_get(&db, "c", "3");
     }
 
@@ -550,7 +550,7 @@ mod tests {
 
         let db = Kv::open(&path).unwrap();
 
-        assert!(matches!(db.get(b"a"), Err(Error::NotFound)));
+        assert_eq!(db.get(b"a").unwrap(), None);
         assert_kv_get(&db, "b", "2");
     }
 
@@ -600,7 +600,7 @@ mod tests {
     }
 
     fn assert_kv_get(db: &Kv, key: &str, val: &str) {
-        assert_eq!(db.get(key.as_bytes()).unwrap(), val.as_bytes());
+        assert_eq!(db.get(key.as_bytes()).unwrap(), Some(val.as_bytes()));
     }
 
     fn vassourate_writes(db: &Kv, path: &Path) -> RawFd {

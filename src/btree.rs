@@ -32,7 +32,7 @@ impl BTree {
         })
     }
 
-    pub fn get<'p>(&self, pager: &'p impl Pager, key: &[u8]) -> Result<&'p [u8]> {
+    pub fn get<'p>(&self, pager: &'p impl Pager, key: &[u8]) -> Result<Option<&'p [u8]>> {
         if !key_is_valid(key) {
             return Err(Error::KeyInvalid);
         }
@@ -41,10 +41,10 @@ impl BTree {
 
         for _ in 0..MAX_HEIGHT {
             if node.node_type() == NodeType::Leaf {
-                return match node.find_position(key) {
-                    Ok(index) => Ok(node.into_val(index)),
-                    Err(_) => Err(Error::NotFound),
-                };
+                return Ok(node
+                    .find_position(key)
+                    .ok()
+                    .map(|index| node.into_val(index)));
             }
 
             node = read(pager, node.child(find_child(&node, key)?))?;
@@ -387,23 +387,23 @@ mod tests {
     }
 
     #[test]
-    fn get_should_return_not_found_for_key_before_all() {
+    fn get_should_return_none_for_key_before_all() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
         tree.insert(&mut memory, b"b", b"2", UpdateMode::Upsert)
             .unwrap();
 
-        assert!(matches!(tree.get(&memory, b"a"), Err(Error::NotFound)));
+        assert_eq!(tree.get(&memory, b"a").unwrap(), None);
     }
 
     #[test]
-    fn get_should_return_not_found_for_key_after_all() {
+    fn get_should_return_none_for_key_after_all() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
         tree.insert(&mut memory, b"b", b"2", UpdateMode::Upsert)
             .unwrap();
 
-        assert!(matches!(tree.get(&memory, b"c"), Err(Error::NotFound)));
+        assert_eq!(tree.get(&memory, b"c").unwrap(), None);
     }
 
     #[test]
@@ -616,6 +616,7 @@ mod tests {
             assert_eq!(
                 tree.get(&memory, format!("big{i:02}").as_bytes())
                     .unwrap()
+                    .unwrap()
                     .len(),
                 MAX_VAL_SIZE
             );
@@ -693,7 +694,10 @@ mod tests {
         let numbered = insert_numbered(&mut tree, &mut memory);
 
         for entry in &numbered {
-            assert_eq!(tree.get(&memory, &entry.key).unwrap(), entry.val);
+            assert_eq!(
+                tree.get(&memory, &entry.key).unwrap(),
+                Some(entry.val.as_slice())
+            );
         }
     }
 

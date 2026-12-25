@@ -63,7 +63,10 @@ pub fn tree_height(tree: &BTree, pager: &impl Pager) -> usize {
 }
 
 pub fn assert_get(tree: &BTree, pager: &impl Pager, key: &str, val: &str) {
-    assert_eq!(tree.get(pager, key.as_bytes()).unwrap(), val.as_bytes());
+    assert_eq!(
+        tree.get(pager, key.as_bytes()).unwrap(),
+        Some(val.as_bytes())
+    );
 }
 
 pub fn assert_tree_empty(tree: &BTree, pager: &impl Pager) {
