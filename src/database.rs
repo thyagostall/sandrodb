@@ -40,12 +40,7 @@ impl Database {
     }
 
     pub fn create_table(&mut self, table_def: TableDef) -> Result<()> {
-        if table_def.name().starts_with('@') {
-            return Err(Error::InvalidSchema(format!(
-                "table names starting with @ are reserved: {}",
-                table_def.name()
-            )));
-        }
+        reject_reserved_name(table_def.name())?;
 
         if self.find_table_def(table_def.name())?.is_some() {
             return Err(Error::TableExists(table_def.name().to_string()));
@@ -75,6 +70,21 @@ impl Database {
             schema_row,
             UpdateMode::InsertOnly,
         )?;
+        Ok(())
+    }
+
+    pub fn drop_table(&mut self, table: &str) -> Result<()> {
+        reject_reserved_name(table)?;
+
+        let table_def = self.load_table_def(table)?;
+        let schema_primary_key = Record::new().add_bytes("name", table.as_bytes());
+
+        delete_row(&mut self.kv, &build_schema_table_def(), &schema_primary_key)?;
+
+        while let Some(key) = self.find_first_key(&table_def)? {
+            self.kv.remove(&key)?;
+        }
+
         Ok(())
     }
 
@@ -140,9 +150,24 @@ impl Database {
 
     pub fn delete(&mut self, table: &str, primary_key: &Record) -> Result<bool> {
         let table_def = self.load_table_def(table)?;
-        let primary_key_values = table_def.extract_primary_key_values(primary_key)?;
 
-        self.kv.remove(&table_def.encode_key(&primary_key_values))
+        delete_row(&mut self.kv, &table_def, primary_key)
+    }
+
+    fn find_first_key(&self, table_def: &TableDef) -> Result<Option<Vec<u8>>> {
+        let cursor = self
+            .kv
+            .seek(&table_def.encode_start_key(), Comparison::GreaterEqual)?;
+
+        let Some((key, _)) = cursor.current() else {
+            return Ok(None);
+        };
+
+        if !table_def.is_key_in_table(key) {
+            return Ok(None);
+        }
+
+        Ok(Some(key.to_vec()))
     }
 
     fn load_table_def(&self, name: &str) -> Result<TableDef> {
@@ -196,6 +221,22 @@ fn read_row(kv: &Kv, table_def: &TableDef, primary_key: &Record) -> Result<Optio
     table_def.decode_row(primary_key_values, encoded).map(Some)
 }
 
+fn reject_reserved_name(name: &str) -> Result<()> {
+    if name.starts_with('@') {
+        return Err(Error::InvalidSchema(format!(
+            "table names starting with @ are reserved: {name}"
+        )));
+    }
+
+    Ok(())
+}
+
+fn delete_row(kv: &mut Kv, table_def: &TableDef, primary_key: &Record) -> Result<bool> {
+    let primary_key_values = table_def.extract_primary_key_values(primary_key)?;
+
+    kv.remove(&table_def.encode_key(&primary_key_values))
+}
+
 fn encode_bound_key(table_def: &TableDef, bound: Bound<&Record>) -> Result<Bound<Vec<u8>>> {
     let encode_primary_key = |primary_key| {
         table_def
@@ -242,7 +283,7 @@ fn build_internal_table_def(
 
 impl Scanner<'_> {
     fn is_in_range(&self, key: &[u8]) -> bool {
-        if !key.starts_with(&self.table_def.encode_start_key()) {
+        if !self.table_def.is_key_in_table(key) {
             return false;
         }
 
@@ -419,6 +460,94 @@ mod tests {
             db.get("users", &build_user_primary_key("ana")).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn drop_table_should_reject_reserved_name() {
+        let path = temp_path();
+        let mut db = Database::open(&path).unwrap();
+
+        let dropped = db.drop_table("@table");
+
+        assert!(matches!(dropped, Err(Error::InvalidSchema(_))));
+    }
+
+    #[test]
+    fn drop_table_should_fail_for_unknown_table() {
+        let path = temp_path();
+        let mut db = Database::open(&path).unwrap();
+
+        let dropped = db.drop_table("users");
+
+        assert!(matches!(dropped, Err(Error::TableNotFound(table)) if table == "users"));
+    }
+
+    #[test]
+    fn drop_table_should_remove_schema() {
+        let path = temp_path();
+        let mut db = open_database_with_users(&path);
+
+        db.drop_table("users").unwrap();
+
+        assert!(matches!(
+            db.get("users", &build_user_primary_key("a")),
+            Err(Error::TableNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn drop_table_should_remove_rows() {
+        let path = temp_path();
+        let mut db = open_database_with_five_users(&path);
+        let table_def = db.load_table_def("users").unwrap();
+
+        db.drop_table("users").unwrap();
+
+        assert_eq!(db.find_first_key(&table_def).unwrap(), None);
+    }
+
+    #[test]
+    fn drop_table_should_keep_rows_of_other_tables() {
+        let path = temp_path();
+        let mut db = open_database_with_five_users(&path);
+        db.create_table(build_users_table_def("admins")).unwrap();
+        db.insert("admins", build_user_row("a", 1)).unwrap();
+
+        db.drop_table("users").unwrap();
+
+        let scanner = db
+            .scan("admins", Unbounded, Unbounded, Direction::Ascending)
+            .unwrap();
+        assert_eq!(collect_user_names(scanner), ["a"]);
+    }
+
+    #[test]
+    fn drop_table_should_keep_table_dropped_after_reopen() {
+        let path = temp_path();
+        let mut db = open_database_with_five_users(&path);
+        db.drop_table("users").unwrap();
+        drop(db);
+
+        let db = Database::open(&path).unwrap();
+
+        assert!(matches!(
+            db.get("users", &build_user_primary_key("a")),
+            Err(Error::TableNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn drop_table_should_let_table_be_created_again_empty() {
+        let path = temp_path();
+        let mut db = open_database_with_five_users(&path);
+        db.drop_table("users").unwrap();
+
+        db.create_table(build_users_table_def("users")).unwrap();
+
+        let scanner = db
+            .scan("users", Unbounded, Unbounded, Direction::Ascending)
+            .unwrap();
+        assert!(collect_user_names(scanner).is_empty());
     }
 
     #[test]

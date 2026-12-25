@@ -167,6 +167,10 @@ impl TableDef {
         next_prefix.to_be_bytes().to_vec()
     }
 
+    pub fn is_key_in_table(&self, key: &[u8]) -> bool {
+        key.starts_with(&self.encode_start_key())
+    }
+
     pub fn decode_key(&self, key: &[u8]) -> Result<Vec<Value>> {
         let (prefix_bytes, encoded) = key.split_first_chunk::<4>().ok_or(Error::Corrupt)?;
 
@@ -735,6 +739,23 @@ mod tests {
         let record = Record::new().add_int64("k2", 3);
 
         assert_eq!(record.get("k2"), Some(&build_int64(3)));
+    }
+
+    #[test]
+    fn is_key_in_table_should_reject_key_of_next_table() {
+        let table = build_table();
+        let next_table = build_table().with_prefix(table.prefix() + 1);
+
+        assert!(
+            !table.is_key_in_table(&next_table.encode_key(&[build_bytes("a"), build_int64(1)]))
+        );
+    }
+
+    #[test]
+    fn is_key_in_table_should_accept_own_key() {
+        let table = build_table();
+
+        assert!(table.is_key_in_table(&table.encode_key(&[build_bytes("a"), build_int64(1)])));
     }
 
     #[test]
