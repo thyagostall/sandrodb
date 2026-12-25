@@ -1,4 +1,3 @@
-use crate::bytes::{get_u16, get_u64, set_u16, set_u64};
 use crate::error::{Error, Result};
 use crate::pager::PageId;
 
@@ -42,7 +41,7 @@ pub struct ChildRef<'a> {
 
 impl<B: AsRef<[u8]>> Node<B> {
     pub fn node_type(&self) -> NodeType {
-        match get_u16(&self.bytes()[TYPE_POS..]) {
+        match self.read_u16(TYPE_POS) {
             1 => NodeType::Internal,
             2 => NodeType::Leaf,
             other => unreachable!("node type {other} is rejected when the node is read"),
@@ -50,7 +49,7 @@ impl<B: AsRef<[u8]>> Node<B> {
     }
 
     pub fn key_count(&self) -> usize {
-        usize::from(get_u16(&self.bytes()[KEY_COUNT_POS..]))
+        usize::from(self.read_u16(KEY_COUNT_POS))
     }
 
     pub fn child(&self, i: usize) -> PageId {
@@ -62,7 +61,7 @@ impl<B: AsRef<[u8]>> Node<B> {
     fn ptr(&self, i: usize) -> u64 {
         assert!(i < self.key_count());
 
-        get_u64(&self.bytes()[HEADER_SIZE + POINTER_SIZE * i..])
+        self.read_u64(HEADER_SIZE + POINTER_SIZE * i)
     }
 
     pub fn key(&self, i: usize) -> &[u8] {
@@ -153,8 +152,8 @@ impl<B: AsRef<[u8]>> Node<B> {
         assert!(i < self.key_count());
 
         let kv = self.kv_pos(i);
-        let key_len = usize::from(get_u16(&self.bytes()[kv + KV_KEY_LEN_POS..]));
-        let val_len = usize::from(get_u16(&self.bytes()[kv + KV_VAL_LEN_POS..]));
+        let key_len = usize::from(self.read_u16(kv + KV_KEY_LEN_POS));
+        let val_len = usize::from(self.read_u16(kv + KV_VAL_LEN_POS));
 
         (kv + KV_SIZES_SIZE, key_len, val_len)
     }
@@ -168,7 +167,7 @@ impl<B: AsRef<[u8]>> Node<B> {
             return 0;
         }
 
-        usize::from(get_u16(&self.bytes()[self.offset_pos(i)..]))
+        usize::from(self.read_u16(self.offset_pos(i)))
     }
 
     fn offset_pos(&self, i: usize) -> usize {
@@ -184,7 +183,7 @@ impl<B: AsRef<[u8]>> Node<B> {
             return false;
         }
 
-        let node_type = get_u16(&self.bytes()[TYPE_POS..]);
+        let node_type = self.read_u16(TYPE_POS);
         let is_internal = node_type == NodeType::Internal as u16;
 
         if !is_internal && node_type != NodeType::Leaf as u16 {
@@ -206,8 +205,8 @@ impl<B: AsRef<[u8]>> Node<B> {
                 return false;
             }
 
-            let key_len = usize::from(get_u16(&self.bytes()[kv + KV_KEY_LEN_POS..]));
-            let val_len = usize::from(get_u16(&self.bytes()[kv + KV_VAL_LEN_POS..]));
+            let key_len = usize::from(self.read_u16(kv + KV_KEY_LEN_POS));
+            let val_len = usize::from(self.read_u16(kv + KV_VAL_LEN_POS));
             offset += KV_SIZES_SIZE + key_len + val_len;
 
             let entry_fits = kvs_start + offset <= len && self.offset(i + 1) == offset;
@@ -219,6 +218,14 @@ impl<B: AsRef<[u8]>> Node<B> {
         }
 
         true
+    }
+
+    fn read_u16(&self, pos: usize) -> u16 {
+        u16::from_le_bytes([self.bytes()[pos], self.bytes()[pos + 1]])
+    }
+
+    fn read_u64(&self, pos: usize) -> u64 {
+        u64::from_le_bytes(*self.bytes()[pos..].first_chunk().unwrap())
     }
 
     fn bytes(&self) -> &[u8] {
@@ -372,8 +379,8 @@ impl Node<Vec<u8>> {
         let val_start = key_start + key.len();
         let next_offset = self.offset(i) + KV_SIZES_SIZE + key.len() + val.len();
 
-        set_u16(&mut self.data[kv + KV_KEY_LEN_POS..], to_u16(key.len()));
-        set_u16(&mut self.data[kv + KV_VAL_LEN_POS..], to_u16(val.len()));
+        self.write_u16(kv + KV_KEY_LEN_POS, to_u16(key.len()));
+        self.write_u16(kv + KV_VAL_LEN_POS, to_u16(val.len()));
         self.data[key_start..val_start].copy_from_slice(key);
         self.data[val_start..val_start + val.len()].copy_from_slice(val);
 
@@ -383,21 +390,29 @@ impl Node<Vec<u8>> {
     fn set_offset(&mut self, i: usize, offset: usize) {
         let pos = self.offset_pos(i);
 
-        set_u16(&mut self.data[pos..], to_u16(offset));
+        self.write_u16(pos, to_u16(offset));
     }
 
     fn set_ptr(&mut self, i: usize, page: u64) {
         assert!(i < self.key_count());
 
-        set_u64(&mut self.data[HEADER_SIZE + POINTER_SIZE * i..], page);
+        self.write_u64(HEADER_SIZE + POINTER_SIZE * i, page);
     }
 
     fn set_type(&mut self, node_type: NodeType) {
-        set_u16(&mut self.data[TYPE_POS..], node_type as u16);
+        self.write_u16(TYPE_POS, node_type as u16);
     }
 
     fn set_key_count(&mut self, count: usize) {
-        set_u16(&mut self.data[KEY_COUNT_POS..], to_u16(count));
+        self.write_u16(KEY_COUNT_POS, to_u16(count));
+    }
+
+    fn write_u16(&mut self, pos: usize, value: u16) {
+        self.data[pos..pos + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, pos: usize, value: u64) {
+        self.data[pos..pos + 8].copy_from_slice(&value.to_le_bytes());
     }
 }
 

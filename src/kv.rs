@@ -185,7 +185,6 @@ mod tests {
     use std::os::fd::{AsRawFd, RawFd};
 
     use super::*;
-    use crate::bytes::{get_u64, set_u64};
     use crate::test_helpers::{assert_tree_empty, temp_path};
 
     const MANY: usize = 2000;
@@ -282,13 +281,15 @@ mod tests {
         db.insert(b"a", b"1").unwrap();
 
         db.pager.file().read_exact_at(&mut meta, 0).unwrap();
+        let fields: Vec<u64> = meta.as_chunks().0.iter().map(|&field| u64::from_le_bytes(field)).collect();
+
         assert_eq!(&meta[..8], b"SandroDB");
-        assert_eq!(get_u64(&meta[8..]), 2);
-        assert_eq!(get_u64(&meta[16..]), db.tree.root().raw());
-        assert_eq!(get_u64(&meta[24..]), db.pager.flushed());
+        assert_eq!(fields[1], 2);
+        assert_eq!(fields[2], db.tree.root().raw());
+        assert_eq!(fields[3], db.pager.flushed());
 
         for (i, field) in db.free.to_disk().into_iter().enumerate() {
-            assert_eq!(get_u64(&meta[32 + 8 * i..]), field);
+            assert_eq!(fields[4 + i], field);
         }
     }
 
@@ -471,13 +472,13 @@ mod tests {
     }
 
     fn write_meta_page(path: &Path, magic: &[u8; 8], root: u64, flushed: u64) {
-        let mut meta_page = vec![0; PAGE_SIZE];
+        let mut meta_page = [0; PAGE_SIZE];
+        let fields = [u64::from_le_bytes(*magic), FORMAT_VERSION, root, flushed];
         let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).unwrap();
 
-        meta_page[..8].copy_from_slice(magic);
-        set_u64(&mut meta_page[8..], FORMAT_VERSION);
-        set_u64(&mut meta_page[16..], root);
-        set_u64(&mut meta_page[24..], flushed);
+        for (slot, field) in meta_page.as_chunks_mut().0.iter_mut().zip(fields) {
+            *slot = field.to_le_bytes();
+        }
 
         file.write_all_at(&meta_page, 0).unwrap();
     }

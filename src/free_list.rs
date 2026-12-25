@@ -1,10 +1,10 @@
-use crate::bytes::{get_u64, set_u64};
 use crate::error::{Error, Result};
-use crate::node::PAGE_SIZE;
+use crate::node::{PAGE_SIZE, Page};
 use crate::pager::{PageId, Pager};
 
-pub const HEADER_SIZE: usize = 8;
-pub const CAPACITY: u64 = ((PAGE_SIZE - HEADER_SIZE) / 8) as u64;
+const NEXT_WORD: usize = 0;
+const FIRST_ITEM_WORD: usize = 1;
+pub const CAPACITY: u64 = (PAGE_SIZE / 8 - FIRST_ITEM_WORD) as u64;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct FreeList {
@@ -110,20 +110,28 @@ fn seq_to_slot(seq: u64) -> usize {
     (seq % CAPACITY) as usize
 }
 
-fn get_next(list_page: &[u8]) -> Result<PageId> {
-    PageId::from_raw(get_u64(list_page)).ok_or(Error::Corrupt)
+fn get_next(list_page: &Page) -> Result<PageId> {
+    PageId::from_raw(word(list_page, NEXT_WORD)).ok_or(Error::Corrupt)
 }
 
-fn set_next(list_page: &mut [u8], next: PageId) {
-    set_u64(list_page, next.raw());
+fn set_next(list_page: &mut Page, next: PageId) {
+    set_word(list_page, NEXT_WORD, next.raw());
 }
 
-fn get_item(list_page: &[u8], slot: usize) -> Result<PageId> {
-    PageId::from_raw(get_u64(&list_page[HEADER_SIZE + 8 * slot..])).ok_or(Error::Corrupt)
+fn get_item(list_page: &Page, slot: usize) -> Result<PageId> {
+    PageId::from_raw(word(list_page, FIRST_ITEM_WORD + slot)).ok_or(Error::Corrupt)
 }
 
-fn set_item(list_page: &mut [u8], slot: usize, id: PageId) {
-    set_u64(&mut list_page[HEADER_SIZE + 8 * slot..], id.raw());
+fn set_item(list_page: &mut Page, slot: usize, id: PageId) {
+    set_word(list_page, FIRST_ITEM_WORD + slot, id.raw());
+}
+
+fn word(page: &Page, index: usize) -> u64 {
+    u64::from_le_bytes(page.as_chunks().0[index])
+}
+
+fn set_word(page: &mut Page, index: usize, value: u64) {
+    page.as_chunks_mut().0[index] = value.to_le_bytes();
 }
 
 #[cfg(test)]
@@ -139,7 +147,7 @@ mod tests {
         let mut list = FreeList::create(&mut memory).unwrap();
         list.push(&mut memory, PageId::new(10)).unwrap();
         list.set_max_seq();
-        memory.get_mut(list.head_page).unwrap()[HEADER_SIZE..HEADER_SIZE + 8].fill(0);
+        set_word(memory.get_mut(list.head_page).unwrap(), FIRST_ITEM_WORD, 0);
 
         assert!(matches!(list.pop(&mut memory), Err(Error::Corrupt)));
     }
