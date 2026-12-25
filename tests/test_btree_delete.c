@@ -20,54 +20,149 @@ static entry long_kvs[LONG];
 static char growing_keys[5][BTREE_MAX_KEY_SIZE];
 static entry growing_kvs[5];
 
-static void test_delete_existing_key(void);
-static void test_delete_missing_key(void);
-static void test_delete_invalid_key(void);
-static void test_delete_all_keys_shrinks_tree(void);
-static void test_delete_missing_key_in_deep_tree(void);
-static void test_delete_descending_merges_left(void);
-static void test_delete_first_key_of_leaf(void);
-static void test_delete_then_reinsert(void);
-static void test_delete_long_keys_ascending(void);
-static void test_delete_long_keys_descending(void);
-static void test_delete_empties_only_child_and_shrinks_two_levels(void);
-static void test_delete_keeps_middle_child_between_full_siblings(void);
-static void test_delete_keeps_last_child_next_to_full_left_sibling(void);
-static void test_delete_with_longer_parent_key_splits_root(void);
-static void test_delete_with_longer_parent_key_splits_internal_node(void);
+static void test_delete_should_reject_empty_key(void);
+static void test_delete_should_reject_too_long_key(void);
+static void test_delete_should_return_not_found_for_missing_key(void);
+static void test_delete_should_return_not_found_for_key_between_keys_in_deep_tree(void);
+static void test_delete_should_return_not_found_for_key_after_all_in_deep_tree(void);
+static void test_delete_should_remove_only_given_key(void);
+static void test_delete_should_remove_first_key_of_leaf(void);
+static void test_delete_should_let_key_be_inserted_again(void);
+static void test_delete_should_leave_empty_tree_after_deleting_all_keys(void);
+static void test_delete_should_keep_remaining_keys_when_deleting_descending(void);
+static void test_delete_should_shrink_tree_when_deleting_all_descending(void);
+static void test_delete_should_keep_remaining_long_keys_when_deleting_ascending(void);
+static void test_delete_should_shrink_tree_when_deleting_all_long_keys_ascending(void);
+static void test_delete_should_keep_remaining_long_keys_when_deleting_descending(void);
+static void test_delete_should_shrink_tree_when_deleting_all_long_keys_descending(void);
+static void test_delete_should_shrink_two_levels_when_only_child_empties(void);
+static void test_delete_should_keep_middle_child_between_full_siblings(void);
+static void test_delete_should_keep_last_child_next_to_full_left_sibling(void);
+static void test_delete_should_split_internal_node_when_parent_key_grows(void);
+static void test_delete_should_split_root_when_parent_key_grows(void);
 
 static void insert_numbered(btree *tree);
 static void insert_long_keys(btree *tree);
+static void delete_ascending(btree *tree, const entry *entries, int from, int to);
+static void delete_descending(btree *tree, const entry *entries, int from, int to);
 static void store_growing_key_leaves(memory_pager *mem, uint64_t leaves[5]);
 static uint64_t store_sentinel_leaf(memory_pager *mem);
 static uint64_t store_leaf(memory_pager *mem, const entry *kvs, uint16_t count);
 static uint64_t store_internal(memory_pager *mem, const uint64_t *children, uint16_t count);
 
 int main(void) {
-    test_delete_existing_key();
-    test_delete_missing_key();
-    test_delete_invalid_key();
-    test_delete_all_keys_shrinks_tree();
-    test_delete_missing_key_in_deep_tree();
-    test_delete_descending_merges_left();
-    test_delete_first_key_of_leaf();
-    test_delete_then_reinsert();
-    test_delete_long_keys_ascending();
-    test_delete_long_keys_descending();
-    test_delete_empties_only_child_and_shrinks_two_levels();
-    test_delete_keeps_middle_child_between_full_siblings();
-    test_delete_keeps_last_child_next_to_full_left_sibling();
-    test_delete_with_longer_parent_key_splits_root();
-    test_delete_with_longer_parent_key_splits_internal_node();
+    test_delete_should_reject_empty_key();
+    test_delete_should_reject_too_long_key();
+
+    test_delete_should_return_not_found_for_missing_key();
+    test_delete_should_return_not_found_for_key_between_keys_in_deep_tree();
+    test_delete_should_return_not_found_for_key_after_all_in_deep_tree();
+
+    test_delete_should_remove_only_given_key();
+    test_delete_should_remove_first_key_of_leaf();
+    test_delete_should_let_key_be_inserted_again();
+
+    test_delete_should_leave_empty_tree_after_deleting_all_keys();
+
+    test_delete_should_keep_remaining_keys_when_deleting_descending();
+    test_delete_should_shrink_tree_when_deleting_all_descending();
+
+    test_delete_should_keep_remaining_long_keys_when_deleting_ascending();
+    test_delete_should_shrink_tree_when_deleting_all_long_keys_ascending();
+
+    test_delete_should_keep_remaining_long_keys_when_deleting_descending();
+    test_delete_should_shrink_tree_when_deleting_all_long_keys_descending();
+
+    test_delete_should_shrink_two_levels_when_only_child_empties();
+    test_delete_should_keep_middle_child_between_full_siblings();
+    test_delete_should_keep_last_child_next_to_full_left_sibling();
+    test_delete_should_split_internal_node_when_parent_key_grows();
+    test_delete_should_split_root_when_parent_key_grows();
 
     printf("ok\n");
     return 0;
 }
 
-static void test_delete_existing_key(void) {
+static void test_delete_should_reject_empty_key(void) {
     memory_pager mem;
     btree tree;
-    slice found;
+
+    memory_pager_init(&mem);
+    btree_create(&tree, &mem.base);
+
+    assert(btree_delete(&tree, str("")) == BTREE_KEY_INVALID);
+
+    assert_tree_empty(&tree);
+
+    memory_pager_destroy(&mem);
+}
+
+static void test_delete_should_reject_too_long_key(void) {
+    static uint8_t long_key[BTREE_MAX_KEY_SIZE + 1];
+    memory_pager mem;
+    btree tree;
+
+    memory_pager_init(&mem);
+    btree_create(&tree, &mem.base);
+
+    assert(btree_delete(&tree, (slice){long_key, BTREE_MAX_KEY_SIZE + 1}) == BTREE_KEY_INVALID);
+
+    assert_tree_empty(&tree);
+
+    memory_pager_destroy(&mem);
+}
+
+static void test_delete_should_return_not_found_for_missing_key(void) {
+    memory_pager mem;
+    btree tree;
+
+    memory_pager_init(&mem);
+    btree_create(&tree, &mem.base);
+    assert(btree_insert(&tree, str("a"), str("1")) == BTREE_OK);
+
+    assert(btree_delete(&tree, str("z")) == BTREE_NOT_FOUND);
+
+    assert_tree_matches(&tree, &mem, (entry[]){{str("a"), str("1")}}, 1);
+
+    memory_pager_destroy(&mem);
+}
+
+static void test_delete_should_return_not_found_for_key_between_keys_in_deep_tree(void) {
+    memory_pager mem;
+    btree tree;
+
+    memory_pager_init(&mem);
+    btree_create(&tree, &mem.base);
+    insert_numbered(&tree);
+    assert(tree_height(&tree) >= 2);
+
+    assert(btree_delete(&tree, str("key00500x")) == BTREE_NOT_FOUND);
+
+    assert_tree_matches(&tree, &mem, numbered, NUMBERED);
+
+    memory_pager_destroy(&mem);
+}
+
+static void test_delete_should_return_not_found_for_key_after_all_in_deep_tree(void) {
+    memory_pager mem;
+    btree tree;
+
+    memory_pager_init(&mem);
+    btree_create(&tree, &mem.base);
+    insert_numbered(&tree);
+    assert(tree_height(&tree) >= 2);
+
+    assert(btree_delete(&tree, str("zzz")) == BTREE_NOT_FOUND);
+
+    assert_tree_matches(&tree, &mem, numbered, NUMBERED);
+
+    memory_pager_destroy(&mem);
+}
+
+static void test_delete_should_remove_only_given_key(void) {
+    memory_pager mem;
+    btree tree;
+
     memory_pager_init(&mem);
     btree_create(&tree, &mem.base);
     assert(btree_insert(&tree, str("a"), str("1")) == BTREE_OK);
@@ -76,121 +171,12 @@ static void test_delete_existing_key(void) {
 
     assert(btree_delete(&tree, str("b")) == BTREE_OK);
 
-    assert(btree_get(&tree, str("b"), &found) == BTREE_NOT_FOUND);
-    assert_get(&tree, "a", "1");
-    assert_get(&tree, "c", "3");
     assert_tree_matches(&tree, &mem, (entry[]){{str("a"), str("1")}, {str("c"), str("3")}}, 2);
 
     memory_pager_destroy(&mem);
 }
 
-static void test_delete_missing_key(void) {
-    memory_pager mem;
-    btree tree;
-    memory_pager_init(&mem);
-    btree_create(&tree, &mem.base);
-    assert(btree_insert(&tree, str("a"), str("1")) == BTREE_OK);
-
-    assert(btree_delete(&tree, str("z")) == BTREE_NOT_FOUND);
-
-    assert_get(&tree, "a", "1");
-    assert_tree_matches(&tree, &mem, (entry[]){{str("a"), str("1")}}, 1);
-
-    memory_pager_destroy(&mem);
-}
-
-static void test_delete_invalid_key(void) {
-    static uint8_t long_key[BTREE_MAX_KEY_SIZE + 1];
-    memory_pager mem;
-    btree tree;
-    memory_pager_init(&mem);
-    btree_create(&tree, &mem.base);
-
-    assert(btree_delete(&tree, str("")) == BTREE_KEY_INVALID);
-    assert(btree_delete(&tree, (slice){long_key, BTREE_MAX_KEY_SIZE + 1}) == BTREE_KEY_INVALID);
-
-    assert_tree_empty(&tree);
-
-    memory_pager_destroy(&mem);
-}
-
-static void test_delete_all_keys_shrinks_tree(void) {
-    memory_pager mem;
-    btree tree;
-    slice found;
-    char key[16];
-    memory_pager_init(&mem);
-    btree_create(&tree, &mem.base);
-
-    for (int i = 0; i < 2000; i++) {
-        snprintf(key, sizeof key, "key%05d", i);
-        assert(btree_insert(&tree, str(key), str("v")) == BTREE_OK);
-    }
-
-    assert(node_get_type(pager_get(tree.pager, tree.root)) == NODE_INTERNAL);
-
-    for (int i = 0; i < 2000; i++) {
-        snprintf(key, sizeof key, "key%05d", i);
-        assert(btree_delete(&tree, str(key)) == BTREE_OK);
-    }
-
-    assert_tree_empty(&tree);
-
-    for (int i = 0; i < 2000; i++) {
-        snprintf(key, sizeof key, "key%05d", i);
-        assert(btree_get(&tree, str(key), &found) == BTREE_NOT_FOUND);
-    }
-
-    assert_tree_matches(&tree, &mem, NULL, 0);
-
-    memory_pager_destroy(&mem);
-}
-
-static void test_delete_missing_key_in_deep_tree(void) {
-    memory_pager mem;
-    btree tree;
-
-    memory_pager_init(&mem);
-    btree_create(&tree, &mem.base);
-
-    insert_numbered(&tree);
-
-    assert(tree_height(&tree) >= 2);
-
-    assert(btree_delete(&tree, str("key00500x")) == BTREE_NOT_FOUND);
-    assert(btree_delete(&tree, str("zzz")) == BTREE_NOT_FOUND);
-
-    assert_tree_matches(&tree, &mem, numbered, NUMBERED);
-
-    memory_pager_destroy(&mem);
-}
-
-static void test_delete_descending_merges_left(void) {
-    memory_pager mem;
-    btree tree;
-
-    memory_pager_init(&mem);
-    btree_create(&tree, &mem.base);
-
-    insert_numbered(&tree);
-
-    for (int i = NUMBERED - 1; i >= NUMBERED / 2; i--) {
-        assert(btree_delete(&tree, numbered[i].key) == BTREE_OK);
-    }
-
-    assert_tree_matches(&tree, &mem, numbered, NUMBERED / 2);
-
-    for (int i = NUMBERED / 2 - 1; i >= 0; i--) {
-        assert(btree_delete(&tree, numbered[i].key) == BTREE_OK);
-    }
-
-    assert(tree_height(&tree) == 1);
-    assert_tree_matches(&tree, &mem, NULL, 0);
-
-    memory_pager_destroy(&mem);
-}
-
-static void test_delete_first_key_of_leaf(void) {
+static void test_delete_should_remove_first_key_of_leaf(void) {
     static entry expected[NUMBERED - 1];
     char first[16] = {0};
     memory_pager mem;
@@ -198,14 +184,11 @@ static void test_delete_first_key_of_leaf(void) {
 
     memory_pager_init(&mem);
     btree_create(&tree, &mem.base);
-
     insert_numbered(&tree);
-
     const uint8_t *root = pager_get(tree.pager, tree.root);
     slice first_key = node_get_key(pager_get(tree.pager, node_get_ptr(root, 1)), 0);
     memcpy(first, first_key.data, first_key.len);
     int index = atoi(first + 3);
-
     memcpy(expected, numbered, (size_t)index * sizeof *expected);
     memcpy(expected + index, numbered + index + 1, (size_t)(NUMBERED - index - 1) * sizeof *expected);
 
@@ -216,16 +199,15 @@ static void test_delete_first_key_of_leaf(void) {
     memory_pager_destroy(&mem);
 }
 
-static void test_delete_then_reinsert(void) {
+static void test_delete_should_let_key_be_inserted_again(void) {
     memory_pager mem;
     btree tree;
 
     memory_pager_init(&mem);
     btree_create(&tree, &mem.base);
-
     insert_numbered(&tree);
-
     assert(btree_delete(&tree, numbered[1000].key) == BTREE_OK);
+
     assert(btree_insert(&tree, numbered[1000].key, numbered[1000].val) == BTREE_OK);
 
     assert_tree_matches(&tree, &mem, numbered, NUMBERED);
@@ -233,49 +215,80 @@ static void test_delete_then_reinsert(void) {
     memory_pager_destroy(&mem);
 }
 
-static void test_delete_long_keys_ascending(void) {
+static void test_delete_should_leave_empty_tree_after_deleting_all_keys(void) {
     memory_pager mem;
     btree tree;
 
     memory_pager_init(&mem);
     btree_create(&tree, &mem.base);
+    insert_numbered(&tree);
+    assert(node_get_type(pager_get(tree.pager, tree.root)) == NODE_INTERNAL);
 
+    for (int i = 0; i < NUMBERED; i++) {
+        assert(btree_delete(&tree, numbered[i].key) == BTREE_OK);
+    }
+
+    assert_tree_empty(&tree);
+    assert_tree_matches(&tree, &mem, NULL, 0);
+
+    memory_pager_destroy(&mem);
+}
+
+static void test_delete_should_keep_remaining_keys_when_deleting_descending(void) {
+    memory_pager mem;
+    btree tree;
+
+    memory_pager_init(&mem);
+    btree_create(&tree, &mem.base);
+    insert_numbered(&tree);
+
+    delete_descending(&tree, numbered, NUMBERED / 2, NUMBERED);
+
+    assert_tree_matches(&tree, &mem, numbered, NUMBERED / 2);
+
+    memory_pager_destroy(&mem);
+}
+
+static void test_delete_should_shrink_tree_when_deleting_all_descending(void) {
+    memory_pager mem;
+    btree tree;
+
+    memory_pager_init(&mem);
+    btree_create(&tree, &mem.base);
+    insert_numbered(&tree);
+
+    delete_descending(&tree, numbered, 0, NUMBERED);
+
+    assert(tree_height(&tree) == 1);
+    assert_tree_matches(&tree, &mem, NULL, 0);
+
+    memory_pager_destroy(&mem);
+}
+
+static void test_delete_should_keep_remaining_long_keys_when_deleting_ascending(void) {
+    memory_pager mem;
+    btree tree;
+
+    memory_pager_init(&mem);
+    btree_create(&tree, &mem.base);
     insert_long_keys(&tree);
 
-    for (int i = 0; i < LONG / 2; i++) {
-        assert(btree_delete(&tree, long_kvs[i].key) == BTREE_OK);
-    }
+    delete_ascending(&tree, long_kvs, 0, LONG / 2);
 
     assert_tree_matches(&tree, &mem, long_kvs + LONG / 2, LONG / 2);
 
-    for (int i = LONG / 2; i < LONG; i++) {
-        assert(btree_delete(&tree, long_kvs[i].key) == BTREE_OK);
-    }
-
-    assert(tree_height(&tree) == 1);
-    assert_tree_matches(&tree, &mem, NULL, 0);
-
     memory_pager_destroy(&mem);
 }
 
-static void test_delete_long_keys_descending(void) {
+static void test_delete_should_shrink_tree_when_deleting_all_long_keys_ascending(void) {
     memory_pager mem;
     btree tree;
 
     memory_pager_init(&mem);
     btree_create(&tree, &mem.base);
-
     insert_long_keys(&tree);
 
-    for (int i = LONG - 1; i >= LONG / 2; i--) {
-        assert(btree_delete(&tree, long_kvs[i].key) == BTREE_OK);
-    }
-
-    assert_tree_matches(&tree, &mem, long_kvs, LONG / 2);
-
-    for (int i = LONG / 2 - 1; i >= 0; i--) {
-        assert(btree_delete(&tree, long_kvs[i].key) == BTREE_OK);
-    }
+    delete_ascending(&tree, long_kvs, 0, LONG);
 
     assert(tree_height(&tree) == 1);
     assert_tree_matches(&tree, &mem, NULL, 0);
@@ -283,7 +296,38 @@ static void test_delete_long_keys_descending(void) {
     memory_pager_destroy(&mem);
 }
 
-static void test_delete_empties_only_child_and_shrinks_two_levels(void) {
+static void test_delete_should_keep_remaining_long_keys_when_deleting_descending(void) {
+    memory_pager mem;
+    btree tree;
+
+    memory_pager_init(&mem);
+    btree_create(&tree, &mem.base);
+    insert_long_keys(&tree);
+
+    delete_descending(&tree, long_kvs, LONG / 2, LONG);
+
+    assert_tree_matches(&tree, &mem, long_kvs, LONG / 2);
+
+    memory_pager_destroy(&mem);
+}
+
+static void test_delete_should_shrink_tree_when_deleting_all_long_keys_descending(void) {
+    memory_pager mem;
+    btree tree;
+
+    memory_pager_init(&mem);
+    btree_create(&tree, &mem.base);
+    insert_long_keys(&tree);
+
+    delete_descending(&tree, long_kvs, 0, LONG);
+
+    assert(tree_height(&tree) == 1);
+    assert_tree_matches(&tree, &mem, NULL, 0);
+
+    memory_pager_destroy(&mem);
+}
+
+static void test_delete_should_shrink_two_levels_when_only_child_empties(void) {
     memory_pager mem;
 
     memory_pager_init(&mem);
@@ -301,7 +345,7 @@ static void test_delete_empties_only_child_and_shrinks_two_levels(void) {
     memory_pager_destroy(&mem);
 }
 
-static void test_delete_keeps_middle_child_between_full_siblings(void) {
+static void test_delete_should_keep_middle_child_between_full_siblings(void) {
     entry left[] = {{str(""), str("")}, {str("a"), val_of_size(3000)}, {str("a2"), val_of_size(200)}};
     entry middle[] = {{str("b"), val_of_size(900)}, {str("b2"), val_of_size(10)}};
     entry right[] = {{str("c"), val_of_size(3000)}, {str("c2"), val_of_size(200)}};
@@ -321,7 +365,7 @@ static void test_delete_keeps_middle_child_between_full_siblings(void) {
     memory_pager_destroy(&mem);
 }
 
-static void test_delete_keeps_last_child_next_to_full_left_sibling(void) {
+static void test_delete_should_keep_last_child_next_to_full_left_sibling(void) {
     entry left[] = {{str(""), str("")}, {str("a"), val_of_size(3000)}, {str("a2"), val_of_size(200)}};
     entry last[] = {{str("b"), val_of_size(900)}, {str("b2"), val_of_size(10)}};
     entry expected[] = {left[1], left[2], last[0]};
@@ -340,27 +384,7 @@ static void test_delete_keeps_last_child_next_to_full_left_sibling(void) {
     memory_pager_destroy(&mem);
 }
 
-static void test_delete_with_longer_parent_key_splits_root(void) {
-    uint64_t leaves[6];
-    memory_pager mem;
-
-    memory_pager_init(&mem);
-
-    leaves[0] = store_sentinel_leaf(&mem);
-    store_growing_key_leaves(&mem, leaves + 1);
-    btree tree = {.pager = &mem.base, .root = store_internal(&mem, leaves, 6)};
-
-    assert(tree_height(&tree) == 2);
-
-    assert(btree_delete(&tree, str("00001")) == BTREE_OK);
-
-    assert(tree_height(&tree) == 3);
-    assert_tree_matches(&tree, &mem, growing_kvs, 5);
-
-    memory_pager_destroy(&mem);
-}
-
-static void test_delete_with_longer_parent_key_splits_internal_node(void) {
+static void test_delete_should_split_internal_node_when_parent_key_grows(void) {
     uint64_t leaves[5];
     memory_pager mem;
 
@@ -375,6 +399,26 @@ static void test_delete_with_longer_parent_key_splits_internal_node(void) {
 
     assert(tree_height(&tree) == 3);
     assert(node_get_key_count(pager_get(tree.pager, tree.root)) == 3);
+    assert_tree_matches(&tree, &mem, growing_kvs, 5);
+
+    memory_pager_destroy(&mem);
+}
+
+static void test_delete_should_split_root_when_parent_key_grows(void) {
+    uint64_t leaves[6];
+    memory_pager mem;
+
+    memory_pager_init(&mem);
+
+    leaves[0] = store_sentinel_leaf(&mem);
+    store_growing_key_leaves(&mem, leaves + 1);
+    btree tree = {.pager = &mem.base, .root = store_internal(&mem, leaves, 6)};
+
+    assert(tree_height(&tree) == 2);
+
+    assert(btree_delete(&tree, str("00001")) == BTREE_OK);
+
+    assert(tree_height(&tree) == 3);
     assert_tree_matches(&tree, &mem, growing_kvs, 5);
 
     memory_pager_destroy(&mem);
@@ -398,6 +442,18 @@ static void insert_long_keys(btree *tree) {
     }
 
     assert(tree_height(tree) >= 3);
+}
+
+static void delete_ascending(btree *tree, const entry *entries, int from, int to) {
+    for (int i = from; i < to; i++) {
+        assert(btree_delete(tree, entries[i].key) == BTREE_OK);
+    }
+}
+
+static void delete_descending(btree *tree, const entry *entries, int from, int to) {
+    for (int i = to - 1; i >= from; i--) {
+        assert(btree_delete(tree, entries[i].key) == BTREE_OK);
+    }
 }
 
 static void store_growing_key_leaves(memory_pager *mem, uint64_t leaves[5]) {
