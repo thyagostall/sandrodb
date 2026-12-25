@@ -153,7 +153,7 @@ static void test_write_appends_pages_to_file(void) {
     assert(file_pager_write(&file) == 0);
 
     assert(file.flushed == 3);
-    assert(file.temp_count == 0);
+    assert(file.pending_count == 0);
     assert(pread(fd, on_disk, BTREE_PAGE_SIZE, 1 * BTREE_PAGE_SIZE) == BTREE_PAGE_SIZE);
     assert(on_disk[BTREE_PAGE_SIZE - 1] == 0xAA);
     assert(pread(fd, on_disk, BTREE_PAGE_SIZE, 2 * BTREE_PAGE_SIZE) == BTREE_PAGE_SIZE);
@@ -254,7 +254,7 @@ static void test_write_fails_on_closed_file(void) {
     assert(file_pager_write(&file) == -1);
 
     assert(file.flushed == 1);
-    assert(file.temp_count == 1);
+    assert(file.pending_count == 1);
 
     file_pager_destroy(&file);
 }

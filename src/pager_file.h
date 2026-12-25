@@ -14,6 +14,11 @@ typedef struct {
 } file_chunk;
 
 typedef struct {
+    uint64_t id;
+    uint8_t *page;
+} pending_page;
+
+typedef struct {
     pager base;
     int fd;
 
@@ -22,10 +27,11 @@ typedef struct {
     uint64_t chunks_byte_size;
 
     uint64_t flushed;
+    uint64_t appended;
 
-    uint8_t **temp;
-    uint64_t temp_count;
-    uint64_t temp_capacity;
+    pending_page *pending;
+    uint64_t pending_count;
+    uint64_t pending_capacity;
 } file_pager;
 
 int file_pager_init(file_pager *f, int fd, uint64_t flushed);
