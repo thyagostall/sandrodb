@@ -31,11 +31,11 @@ struct TreeWalk<'a> {
     reachable: u64,
 }
 
-pub fn val_of_size(len: usize) -> &'static [u8] {
+pub fn build_val_of_size(len: usize) -> &'static [u8] {
     &ZERO_BYTES[..len]
 }
 
-pub fn long_key(i: usize) -> Vec<u8> {
+pub fn build_long_key(i: usize) -> Vec<u8> {
     let mut key = vec![b'x'; MAX_KEY_SIZE];
 
     key[..5].copy_from_slice(format!("{i:05}").as_bytes());
@@ -50,7 +50,7 @@ pub fn make_page(marker: u8) -> Page {
     page
 }
 
-pub fn tree_height(tree: &BTree, pager: &impl Pager) -> usize {
+pub fn measure_tree_height(tree: &BTree, pager: &impl Pager) -> usize {
     let mut node = read(pager, tree.root());
     let mut height = 1;
 
@@ -93,7 +93,7 @@ pub fn assert_tree_matches(tree: &BTree, memory: &MemoryPager, expected: &[Entry
     walk_node(&mut walk, tree.root(), &[], None, 0);
 
     assert_eq!(walk.next, expected.len());
-    assert_eq!(walk.reachable, memory.live_pages());
+    assert_eq!(walk.reachable, memory.count_live_pages());
 }
 
 fn read(pager: &impl Pager, id: PageId) -> Node<&[u8]> {

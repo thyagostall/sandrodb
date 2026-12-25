@@ -63,7 +63,7 @@ impl Kv {
     }
 
     pub fn insert(&mut self, key: &[u8], val: &[u8], mode: UpdateMode) -> Result<bool> {
-        let before = self.current_meta();
+        let before = self.capture_meta();
         let inserted = self.tree.insert(
             &mut RecyclePager::new(&mut self.pager, &mut self.free),
             key,
@@ -75,7 +75,7 @@ impl Kv {
     }
 
     pub fn remove(&mut self, key: &[u8]) -> Result<bool> {
-        let before = self.current_meta();
+        let before = self.capture_meta();
         let removed = self
             .tree
             .remove(&mut RecyclePager::new(&mut self.pager, &mut self.free), key);
@@ -83,7 +83,7 @@ impl Kv {
         self.commit_or_revert(before, removed)
     }
 
-    fn current_meta(&self) -> Meta {
+    fn capture_meta(&self) -> Meta {
         Meta {
             root: self.tree.root(),
             flushed: self.pager.flushed(),
@@ -133,7 +133,7 @@ impl Kv {
         self.pager.write()?;
         self.pager.file().sync_all()?;
 
-        write_meta(self.pager.file(), self.current_meta())
+        write_meta(self.pager.file(), self.capture_meta())
     }
 }
 
@@ -257,14 +257,14 @@ mod tests {
         let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
         db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
-        let meta_before = db.current_meta().encode();
-        let size_before = file_size(&db);
+        let meta_before = db.capture_meta().encode();
+        let size_before = read_file_size(&db);
 
         let written = db.insert(b"a", b"2", UpdateMode::InsertOnly).unwrap();
 
         assert!(!written);
-        assert_eq!(db.current_meta().encode(), meta_before);
-        assert_eq!(file_size(&db), size_before);
+        assert_eq!(db.capture_meta().encode(), meta_before);
+        assert_eq!(read_file_size(&db), size_before);
         assert_kv_get(&db, "a", "1");
     }
 
@@ -278,14 +278,14 @@ mod tests {
         drop(db);
         zero_free_list_item(&path, PageId::new(head_page), head_seq);
         let mut db = Kv::open(&path).unwrap();
-        let before = db.current_meta().encode();
+        let before = db.capture_meta().encode();
 
         assert!(matches!(
             db.insert(b"b", b"2", UpdateMode::Upsert),
             Err(Error::Corrupt)
         ));
 
-        assert_eq!(db.current_meta().encode(), before);
+        assert_eq!(db.capture_meta().encode(), before);
     }
 
     #[test]
@@ -442,13 +442,13 @@ mod tests {
         let mut db = Kv::open(&path).unwrap();
         rewrite_keys(&mut db, 0);
         rewrite_keys(&mut db, 1);
-        let size = file_size(&db);
+        let size = read_file_size(&db);
 
         for round in 2..ROUNDS {
             rewrite_keys(&mut db, round);
         }
 
-        assert_eq!(file_size(&db), size);
+        assert_eq!(read_file_size(&db), size);
     }
 
     #[test]
@@ -475,13 +475,13 @@ mod tests {
         rewrite_keys(&mut db, 1);
         drop(db);
         let mut db = Kv::open(&path).unwrap();
-        let size = file_size(&db);
+        let size = read_file_size(&db);
 
         for round in 2..ROUNDS {
             rewrite_keys(&mut db, round);
         }
 
-        assert_eq!(file_size(&db), size);
+        assert_eq!(read_file_size(&db), size);
     }
 
     #[test]
@@ -644,7 +644,7 @@ mod tests {
         }
     }
 
-    fn file_size(db: &Kv) -> u64 {
+    fn read_file_size(db: &Kv) -> u64 {
         db.pager.file().metadata().unwrap().len()
     }
 }

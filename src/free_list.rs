@@ -71,7 +71,7 @@ impl FreeList {
     }
 
     pub fn push(&mut self, pager: &mut impl Pager, id: PageId) -> Result<()> {
-        set_item(
+        write_item(
             pager.get_mut(self.tail_page)?,
             seq_to_slot(self.tail_seq),
             id,
@@ -88,11 +88,11 @@ impl FreeList {
             None => new_list_page(pager)?,
         };
 
-        set_next(pager.get_mut(self.tail_page)?, next);
+        write_next(pager.get_mut(self.tail_page)?, next);
         self.tail_page = next;
 
         if let Some(old_head) = popped.and_then(|popped| popped.old_head) {
-            set_item(pager.get_mut(self.tail_page)?, 0, old_head);
+            write_item(pager.get_mut(self.tail_page)?, 0, old_head);
             self.tail_seq += 1;
         }
 
@@ -109,8 +109,8 @@ impl FreeList {
         }
 
         let list_page = pager.get(self.head_page)?;
-        let id = get_item(list_page, seq_to_slot(self.head_seq))?;
-        let next = get_next(list_page);
+        let id = read_item(list_page, seq_to_slot(self.head_seq))?;
+        let next = read_next(list_page);
         let mut old_head = None;
 
         if seq_to_slot(self.head_seq + 1) == 0 {
@@ -131,27 +131,27 @@ fn seq_to_slot(seq: u64) -> usize {
     (seq % CAPACITY) as usize
 }
 
-fn get_next(list_page: &Page) -> Result<PageId> {
-    PageId::from_raw(word(list_page, NEXT_WORD)).ok_or(Error::Corrupt)
+fn read_next(list_page: &Page) -> Result<PageId> {
+    PageId::from_raw(read_word(list_page, NEXT_WORD)).ok_or(Error::Corrupt)
 }
 
-fn set_next(list_page: &mut Page, next: PageId) {
-    set_word(list_page, NEXT_WORD, next.raw());
+fn write_next(list_page: &mut Page, next: PageId) {
+    write_word(list_page, NEXT_WORD, next.raw());
 }
 
-fn get_item(list_page: &Page, slot: usize) -> Result<PageId> {
-    PageId::from_raw(word(list_page, FIRST_ITEM_WORD + slot)).ok_or(Error::Corrupt)
+fn read_item(list_page: &Page, slot: usize) -> Result<PageId> {
+    PageId::from_raw(read_word(list_page, FIRST_ITEM_WORD + slot)).ok_or(Error::Corrupt)
 }
 
-fn set_item(list_page: &mut Page, slot: usize, id: PageId) {
-    set_word(list_page, FIRST_ITEM_WORD + slot, id.raw());
+fn write_item(list_page: &mut Page, slot: usize, id: PageId) {
+    write_word(list_page, FIRST_ITEM_WORD + slot, id.raw());
 }
 
-fn word(page: &Page, index: usize) -> u64 {
+fn read_word(page: &Page, index: usize) -> u64 {
     u64::from_le_bytes(page.as_chunks().0[index])
 }
 
-fn set_word(page: &mut Page, index: usize, value: u64) {
+fn write_word(page: &mut Page, index: usize, value: u64) {
     page.as_chunks_mut().0[index] = value.to_le_bytes();
 }
 
@@ -168,7 +168,7 @@ mod tests {
         let mut list = FreeList::create(&mut memory).unwrap();
         list.push(&mut memory, PageId::new(10)).unwrap();
         list.set_max_seq();
-        set_word(memory.get_mut(list.head_page).unwrap(), FIRST_ITEM_WORD, 0);
+        write_word(memory.get_mut(list.head_page).unwrap(), FIRST_ITEM_WORD, 0);
 
         assert!(matches!(list.pop(&mut memory), Err(Error::Corrupt)));
     }
@@ -260,7 +260,7 @@ mod tests {
         push_items(&mut list, &mut memory, CAPACITY);
 
         assert_ne!(list.tail_page, first_list_page);
-        assert_eq!(memory.live_pages(), 2);
+        assert_eq!(memory.count_live_pages(), 2);
     }
 
     #[test]

@@ -456,7 +456,7 @@ fn to_u16(value: usize) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_helpers::val_of_size;
+    use crate::test_helpers::build_val_of_size;
 
     #[test]
     fn copy_entries_should_do_nothing_for_zero_entries() {
@@ -542,7 +542,7 @@ mod tests {
 
     #[test]
     fn internal_should_store_children() {
-        let node = Node::internal(&[child(5, ""), child(9, "f")]);
+        let node = Node::internal(&[build_child_ref(5, ""), build_child_ref(9, "f")]);
 
         assert_eq!(node.node_type(), NodeType::Internal);
         assert_eq!(node.key_count(), 2);
@@ -674,8 +674,8 @@ mod tests {
 
     #[test]
     fn merge_should_merge_internal_nodes() {
-        let left = Node::internal(&[child(5, ""), child(9, "f")]);
-        let right = Node::internal(&[child(2, "p")]);
+        let left = Node::internal(&[build_child_ref(5, ""), build_child_ref(9, "f")]);
+        let right = Node::internal(&[build_child_ref(2, "p")]);
 
         let new = Node::merge(&left, &right);
 
@@ -754,7 +754,7 @@ mod tests {
     fn replace_children_should_replace_child_with_one() {
         let old = build_internal_node();
 
-        let new = Node::replace_children(&old, 1, 1, &[child(12, "f")]);
+        let new = Node::replace_children(&old, 1, 1, &[build_child_ref(12, "f")]);
 
         assert_eq!(new.node_type(), NodeType::Internal);
         assert_eq!(new.key_count(), 3);
@@ -767,7 +767,12 @@ mod tests {
     fn replace_children_should_replace_child_with_two() {
         let old = build_internal_node();
 
-        let new = Node::replace_children(&old, 1, 1, &[child(12, "f"), child(13, "k")]);
+        let new = Node::replace_children(
+            &old,
+            1,
+            1,
+            &[build_child_ref(12, "f"), build_child_ref(13, "k")],
+        );
 
         assert_eq!(new.key_count(), 4);
         assert_child(&new, 0, 5, "");
@@ -784,7 +789,11 @@ mod tests {
             &old,
             1,
             1,
-            &[child(12, "f"), child(13, "h"), child(14, "k")],
+            &[
+                build_child_ref(12, "f"),
+                build_child_ref(13, "h"),
+                build_child_ref(14, "k"),
+            ],
         );
 
         assert_eq!(new.key_count(), 5);
@@ -799,7 +808,12 @@ mod tests {
     fn replace_children_should_replace_first_child() {
         let old = build_internal_node();
 
-        let new = Node::replace_children(&old, 0, 1, &[child(20, ""), child(21, "c")]);
+        let new = Node::replace_children(
+            &old,
+            0,
+            1,
+            &[build_child_ref(20, ""), build_child_ref(21, "c")],
+        );
 
         assert_eq!(new.key_count(), 4);
         assert_child(&new, 0, 20, "");
@@ -812,7 +826,12 @@ mod tests {
     fn replace_children_should_replace_last_child() {
         let old = build_internal_node();
 
-        let new = Node::replace_children(&old, 2, 1, &[child(30, "p"), child(31, "t")]);
+        let new = Node::replace_children(
+            &old,
+            2,
+            1,
+            &[build_child_ref(30, "p"), build_child_ref(31, "t")],
+        );
 
         assert_eq!(new.key_count(), 4);
         assert_child(&new, 0, 5, "");
@@ -825,7 +844,7 @@ mod tests {
     fn replace_children_should_replace_first_two_children_with_one() {
         let old = build_internal_node();
 
-        let new = Node::replace_children(&old, 0, 2, &[child(40, "")]);
+        let new = Node::replace_children(&old, 0, 2, &[build_child_ref(40, "")]);
 
         assert_eq!(new.node_type(), NodeType::Internal);
         assert_eq!(new.key_count(), 2);
@@ -837,7 +856,7 @@ mod tests {
     fn replace_children_should_replace_last_two_children_with_one() {
         let old = build_internal_node();
 
-        let new = Node::replace_children(&old, 1, 2, &[child(40, "f")]);
+        let new = Node::replace_children(&old, 1, 2, &[build_child_ref(40, "f")]);
 
         assert_eq!(new.node_type(), NodeType::Internal);
         assert_eq!(new.key_count(), 2);
@@ -1084,7 +1103,7 @@ mod tests {
 
     #[test]
     fn split_should_split_in_two() {
-        let old = oversized_leaf(&[(b"a", 1500), (b"b", 1500), (b"c", 1500)]);
+        let old = build_oversized_leaf(&[(b"a", 1500), (b"b", 1500), (b"c", 1500)]);
 
         let pieces = old.split();
 
@@ -1100,7 +1119,7 @@ mod tests {
 
     #[test]
     fn split_should_split_in_three() {
-        let old = oversized_leaf(&[(b"a", 3000), (b"b", 3000), (b"c", 2000)]);
+        let old = build_oversized_leaf(&[(b"a", 3000), (b"b", 3000), (b"c", 2000)]);
 
         let pieces = old.split();
 
@@ -1115,7 +1134,7 @@ mod tests {
 
     #[test]
     fn split_should_keep_heavy_left_half_alone() {
-        let old = oversized_leaf(&[(b"a", 3000), (b"b", 3000), (b"c", 1), (b"d", 1)]);
+        let old = build_oversized_leaf(&[(b"a", 3000), (b"b", 3000), (b"c", 1), (b"d", 1)]);
 
         let pieces = old.split();
 
@@ -1136,20 +1155,24 @@ mod tests {
     }
 
     fn build_internal_node() -> Node<Vec<u8>> {
-        Node::internal(&[child(5, ""), child(9, "f"), child(2, "p")])
+        Node::internal(&[
+            build_child_ref(5, ""),
+            build_child_ref(9, "f"),
+            build_child_ref(2, "p"),
+        ])
     }
 
-    fn oversized_leaf(entries: &[(&[u8], usize)]) -> Node<Vec<u8>> {
+    fn build_oversized_leaf(entries: &[(&[u8], usize)]) -> Node<Vec<u8>> {
         let mut node = Node::empty(NodeType::Leaf, entries.len(), 2 * PAGE_SIZE);
 
         for (i, (key, val_len)) in entries.iter().enumerate() {
-            node.set_entry(i, 0, key, val_of_size(*val_len));
+            node.set_entry(i, 0, key, build_val_of_size(*val_len));
         }
 
         node
     }
 
-    fn child(id: u64, key: &str) -> ChildRef<'_> {
+    fn build_child_ref(id: u64, key: &str) -> ChildRef<'_> {
         ChildRef {
             id: PageId::new(id),
             key: key.as_bytes(),

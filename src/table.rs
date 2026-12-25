@@ -91,7 +91,7 @@ impl TableDef {
             )));
         }
 
-        if let Some(duplicate) = first_duplicate_column(columns.iter().map(|column| &column.name)) {
+        if let Some(duplicate) = find_duplicate_column(columns.iter().map(|column| &column.name)) {
             return Err(Error::InvalidSchema(format!(
                 "duplicate column {duplicate}"
             )));
@@ -118,12 +118,12 @@ impl TableDef {
         self
     }
 
-    pub fn primary_key_values(&self, record: &Record) -> Result<Vec<Value>> {
-        values_in_order(record, self.primary_key_columns())
+    pub fn extract_primary_key_values(&self, record: &Record) -> Result<Vec<Value>> {
+        order_values(record, self.primary_key_columns())
     }
 
-    pub fn row_values(&self, record: &Record) -> Result<Vec<Value>> {
-        values_in_order(record, &self.columns)
+    pub fn extract_row_values(&self, record: &Record) -> Result<Vec<Value>> {
+        order_values(record, &self.columns)
     }
 
     pub fn encode_row(&self, row_values: &[Value]) -> (Vec<u8>, Vec<u8>) {
@@ -191,8 +191,8 @@ impl TableDef {
     }
 }
 
-fn values_in_order(record: &Record, columns: &[Column]) -> Result<Vec<Value>> {
-    if let Some(duplicate) = first_duplicate_column(record.columns.iter()) {
+fn order_values(record: &Record, columns: &[Column]) -> Result<Vec<Value>> {
+    if let Some(duplicate) = find_duplicate_column(record.columns.iter()) {
         return Err(Error::DuplicateColumn(duplicate.clone()));
     }
 
@@ -220,9 +220,7 @@ fn values_in_order(record: &Record, columns: &[Column]) -> Result<Vec<Value>> {
         .collect()
 }
 
-fn first_duplicate_column<'a>(
-    column_names: impl Iterator<Item = &'a String>,
-) -> Option<&'a String> {
+fn find_duplicate_column<'a>(column_names: impl Iterator<Item = &'a String>) -> Option<&'a String> {
     let mut seen = Vec::new();
 
     for column_name in column_names {
@@ -277,10 +275,15 @@ mod tests {
     #[test]
     fn decode_row_should_return_record_in_schema_order() {
         let table = build_table();
-        let (_, encoded) = table.encode_row(&[bytes("a"), int64(1), bytes("x"), int64(9)]);
+        let (_, encoded) = table.encode_row(&[
+            build_bytes("a"),
+            build_int64(1),
+            build_bytes("x"),
+            build_int64(9),
+        ]);
 
         let record = table
-            .decode_row(vec![bytes("a"), int64(1)], &encoded)
+            .decode_row(vec![build_bytes("a"), build_int64(1)], &encoded)
             .unwrap();
 
         assert_eq!(
@@ -296,7 +299,7 @@ mod tests {
     #[test]
     fn decode_values_should_reject_truncated_bytes() {
         let table = build_table();
-        let mut encoded = table.encode_values(&[bytes("hello"), int64(1)]);
+        let mut encoded = table.encode_values(&[build_bytes("hello"), build_int64(1)]);
         encoded.truncate(4);
 
         assert!(matches!(table.decode_values(&encoded), Err(Error::Corrupt)));
@@ -305,7 +308,7 @@ mod tests {
     #[test]
     fn decode_values_should_reject_truncated_int64() {
         let table = build_table();
-        let mut encoded = table.encode_values(&[bytes("hello"), int64(1)]);
+        let mut encoded = table.encode_values(&[build_bytes("hello"), build_int64(1)]);
         encoded.pop();
 
         assert!(matches!(table.decode_values(&encoded), Err(Error::Corrupt)));
@@ -314,7 +317,7 @@ mod tests {
     #[test]
     fn decode_values_should_reject_trailing_bytes() {
         let table = build_table();
-        let mut encoded = table.encode_values(&[bytes("hello"), int64(1)]);
+        let mut encoded = table.encode_values(&[build_bytes("hello"), build_int64(1)]);
         encoded.push(0);
 
         assert!(matches!(table.decode_values(&encoded), Err(Error::Corrupt)));
@@ -323,7 +326,7 @@ mod tests {
     #[test]
     fn decode_values_should_read_encoded_values() {
         let table = build_table();
-        let values = vec![bytes("hello"), int64(-5)];
+        let values = vec![build_bytes("hello"), build_int64(-5)];
 
         let decoded = table.decode_values(&table.encode_values(&values)).unwrap();
 
@@ -333,7 +336,7 @@ mod tests {
     #[test]
     fn decode_values_should_read_empty_bytes() {
         let table = build_table();
-        let values = vec![bytes(""), int64(0)];
+        let values = vec![build_bytes(""), build_int64(0)];
 
         let decoded = table.decode_values(&table.encode_values(&values)).unwrap();
 
@@ -344,7 +347,7 @@ mod tests {
     fn encode_key_should_start_with_big_endian_prefix() {
         let table = build_table();
 
-        let key = table.encode_key(&[bytes("a"), int64(1)]);
+        let key = table.encode_key(&[build_bytes("a"), build_int64(1)]);
 
         assert_eq!(key[..4], [0x01, 0x02, 0x03, 0x04]);
     }
@@ -353,7 +356,7 @@ mod tests {
     fn encode_key_should_append_primary_key_values_after_prefix() {
         let table = build_table();
 
-        let key = table.encode_key(&[bytes("ab"), int64(1)]);
+        let key = table.encode_key(&[build_bytes("ab"), build_int64(1)]);
 
         assert_eq!(key[4..6], 2u16.to_le_bytes());
         assert_eq!(&key[6..8], b"ab");
@@ -363,7 +366,12 @@ mod tests {
     #[test]
     fn encode_row_should_put_primary_key_in_key() {
         let table = build_table();
-        let row_values = [bytes("a"), int64(1), bytes("x"), int64(9)];
+        let row_values = [
+            build_bytes("a"),
+            build_int64(1),
+            build_bytes("x"),
+            build_int64(9),
+        ];
 
         let (key, encoded) = table.encode_row(&row_values);
 
@@ -375,7 +383,7 @@ mod tests {
     fn encode_values_should_write_bytes_with_length() {
         let table = build_table();
 
-        let encoded = table.encode_values(&[bytes("hello")]);
+        let encoded = table.encode_values(&[build_bytes("hello")]);
 
         assert_eq!(encoded[..2], 5u16.to_le_bytes());
         assert_eq!(&encoded[2..], b"hello");
@@ -385,9 +393,101 @@ mod tests {
     fn encode_values_should_write_int64_in_eight_bytes() {
         let table = build_table();
 
-        let encoded = table.encode_values(&[int64(-2)]);
+        let encoded = table.encode_values(&[build_int64(-2)]);
 
         assert_eq!(encoded, (-2i64).to_le_bytes());
+    }
+
+    #[test]
+    fn extract_primary_key_values_should_reject_missing_column() {
+        let table = build_table();
+        let record = Record::new().add_bytes("k1", b"a");
+
+        assert!(
+            matches!(table.extract_primary_key_values(&record), Err(Error::MissingColumn(column)) if column == "k2")
+        );
+    }
+
+    #[test]
+    fn extract_primary_key_values_should_reject_extra_column() {
+        let table = build_table();
+        let record = build_primary_key_record().add_bytes("v1", b"x");
+
+        assert!(
+            matches!(table.extract_primary_key_values(&record), Err(Error::ExtraColumn(column)) if column == "v1")
+        );
+    }
+
+    #[test]
+    fn extract_primary_key_values_should_reject_unknown_column() {
+        let table = build_table();
+        let record = build_primary_key_record().add_bytes("nope", b"x");
+
+        assert!(
+            matches!(table.extract_primary_key_values(&record), Err(Error::ExtraColumn(column)) if column == "nope")
+        );
+    }
+
+    #[test]
+    fn extract_primary_key_values_should_reject_duplicate_column() {
+        let table = build_table();
+        let record = build_primary_key_record().add_bytes("k1", b"b");
+
+        assert!(
+            matches!(table.extract_primary_key_values(&record), Err(Error::DuplicateColumn(column)) if column == "k1")
+        );
+    }
+
+    #[test]
+    fn extract_primary_key_values_should_reject_wrong_type() {
+        let table = build_table();
+        let record = Record::new().add_int64("k1", 1).add_int64("k2", 1);
+
+        assert!(
+            matches!(table.extract_primary_key_values(&record), Err(Error::WrongType(column)) if column == "k1")
+        );
+    }
+
+    #[test]
+    fn extract_primary_key_values_should_reorder_into_schema_order() {
+        let table = build_table();
+        let record = Record::new().add_int64("k2", 1).add_bytes("k1", b"a");
+
+        let values = table.extract_primary_key_values(&record).unwrap();
+
+        assert_eq!(values, vec![build_bytes("a"), build_int64(1)]);
+    }
+
+    #[test]
+    fn extract_row_values_should_reject_missing_column() {
+        let table = build_table();
+        let record = build_primary_key_record().add_bytes("v1", b"x");
+
+        assert!(
+            matches!(table.extract_row_values(&record), Err(Error::MissingColumn(column)) if column == "v2")
+        );
+    }
+
+    #[test]
+    fn extract_row_values_should_reorder_into_schema_order() {
+        let table = build_table();
+        let record = Record::new()
+            .add_int64("v2", 9)
+            .add_bytes("v1", b"x")
+            .add_int64("k2", 1)
+            .add_bytes("k1", b"a");
+
+        let values = table.extract_row_values(&record).unwrap();
+
+        assert_eq!(
+            values,
+            vec![
+                build_bytes("a"),
+                build_int64(1),
+                build_bytes("x"),
+                build_int64(9)
+            ]
+        );
     }
 
     #[test]
@@ -401,14 +501,14 @@ mod tests {
     fn get_should_return_added_bytes() {
         let record = Record::new().add_bytes("k1", b"a");
 
-        assert_eq!(record.get("k1"), Some(&bytes("a")));
+        assert_eq!(record.get("k1"), Some(&build_bytes("a")));
     }
 
     #[test]
     fn get_should_return_added_int64() {
         let record = Record::new().add_int64("k2", 3);
 
-        assert_eq!(record.get("k2"), Some(&int64(3)));
+        assert_eq!(record.get("k2"), Some(&build_int64(3)));
     }
 
     #[test]
@@ -451,90 +551,6 @@ mod tests {
         assert_eq!(table.name(), "t1");
     }
 
-    #[test]
-    fn primary_key_values_should_reject_missing_column() {
-        let table = build_table();
-        let record = Record::new().add_bytes("k1", b"a");
-
-        assert!(
-            matches!(table.primary_key_values(&record), Err(Error::MissingColumn(column)) if column == "k2")
-        );
-    }
-
-    #[test]
-    fn primary_key_values_should_reject_extra_column() {
-        let table = build_table();
-        let record = primary_key_record().add_bytes("v1", b"x");
-
-        assert!(
-            matches!(table.primary_key_values(&record), Err(Error::ExtraColumn(column)) if column == "v1")
-        );
-    }
-
-    #[test]
-    fn primary_key_values_should_reject_unknown_column() {
-        let table = build_table();
-        let record = primary_key_record().add_bytes("nope", b"x");
-
-        assert!(
-            matches!(table.primary_key_values(&record), Err(Error::ExtraColumn(column)) if column == "nope")
-        );
-    }
-
-    #[test]
-    fn primary_key_values_should_reject_duplicate_column() {
-        let table = build_table();
-        let record = primary_key_record().add_bytes("k1", b"b");
-
-        assert!(
-            matches!(table.primary_key_values(&record), Err(Error::DuplicateColumn(column)) if column == "k1")
-        );
-    }
-
-    #[test]
-    fn primary_key_values_should_reject_wrong_type() {
-        let table = build_table();
-        let record = Record::new().add_int64("k1", 1).add_int64("k2", 1);
-
-        assert!(
-            matches!(table.primary_key_values(&record), Err(Error::WrongType(column)) if column == "k1")
-        );
-    }
-
-    #[test]
-    fn primary_key_values_should_reorder_into_schema_order() {
-        let table = build_table();
-        let record = Record::new().add_int64("k2", 1).add_bytes("k1", b"a");
-
-        let values = table.primary_key_values(&record).unwrap();
-
-        assert_eq!(values, vec![bytes("a"), int64(1)]);
-    }
-
-    #[test]
-    fn row_values_should_reject_missing_column() {
-        let table = build_table();
-        let record = primary_key_record().add_bytes("v1", b"x");
-
-        assert!(
-            matches!(table.row_values(&record), Err(Error::MissingColumn(column)) if column == "v2")
-        );
-    }
-
-    #[test]
-    fn row_values_should_reorder_into_schema_order() {
-        let table = build_table();
-        let record = Record::new()
-            .add_int64("v2", 9)
-            .add_bytes("v1", b"x")
-            .add_int64("k2", 1)
-            .add_bytes("k1", b"a");
-
-        let values = table.row_values(&record).unwrap();
-
-        assert_eq!(values, vec![bytes("a"), int64(1), bytes("x"), int64(9)]);
-    }
-
     fn build_table() -> TableDef {
         let columns = vec![
             Column::new("k1", ValueType::Bytes),
@@ -547,15 +563,15 @@ mod tests {
         table.with_prefix(0x01020304)
     }
 
-    fn primary_key_record() -> Record {
+    fn build_primary_key_record() -> Record {
         Record::new().add_bytes("k1", b"a").add_int64("k2", 1)
     }
 
-    fn bytes(text: &str) -> Value {
+    fn build_bytes(text: &str) -> Value {
         Value::Bytes(text.as_bytes().to_vec())
     }
 
-    fn int64(value: i64) -> Value {
+    fn build_int64(value: i64) -> Value {
         Value::Int64(value)
     }
 }

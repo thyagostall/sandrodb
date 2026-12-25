@@ -11,11 +11,11 @@ impl MemoryPager {
         MemoryPager { pages: vec![None] }
     }
 
-    pub fn live_pages(&self) -> u64 {
+    pub fn count_live_pages(&self) -> u64 {
         self.pages.iter().filter(|page| page.is_some()).count() as u64
     }
 
-    fn slot(&mut self, id: PageId) -> Result<&mut Option<Box<Page>>> {
+    fn find_slot(&mut self, id: PageId) -> Result<&mut Option<Box<Page>>> {
         match self.pages.get_mut(id.raw() as usize) {
             Some(slot @ Some(_)) => Ok(slot),
             _ => Err(Error::Corrupt),
@@ -43,11 +43,11 @@ impl Pager for MemoryPager {
     }
 
     fn get_mut(&mut self, id: PageId) -> Result<&mut Page> {
-        Ok(self.slot(id)?.as_deref_mut().unwrap())
+        Ok(self.find_slot(id)?.as_deref_mut().unwrap())
     }
 
     fn free(&mut self, id: PageId) -> Result<()> {
-        *self.slot(id)? = None;
+        *self.find_slot(id)? = None;
         Ok(())
     }
 }

@@ -85,7 +85,7 @@ impl Database {
 
     pub fn delete(&mut self, table: &str, primary_key: &Record) -> Result<bool> {
         let table_def = self.load_table_def(table)?;
-        let primary_key_values = table_def.primary_key_values(primary_key)?;
+        let primary_key_values = table_def.extract_primary_key_values(primary_key)?;
 
         self.kv.remove(&table_def.encode_key(&primary_key_values))
     }
@@ -132,7 +132,7 @@ impl Database {
 }
 
 fn read_row(kv: &Kv, table_def: &TableDef, primary_key: &Record) -> Result<Option<Record>> {
-    let primary_key_values = table_def.primary_key_values(primary_key)?;
+    let primary_key_values = table_def.extract_primary_key_values(primary_key)?;
 
     let Some(encoded) = kv.get(&table_def.encode_key(&primary_key_values))? else {
         return Ok(None);
@@ -142,7 +142,7 @@ fn read_row(kv: &Kv, table_def: &TableDef, primary_key: &Record) -> Result<Optio
 }
 
 fn write_row(kv: &mut Kv, table_def: &TableDef, row: Record, mode: UpdateMode) -> Result<bool> {
-    let (key, encoded) = table_def.encode_row(&table_def.row_values(&row)?);
+    let (key, encoded) = table_def.encode_row(&table_def.extract_row_values(&row)?);
 
     kv.insert(&key, &encoded, mode)
 }

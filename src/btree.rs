@@ -95,7 +95,7 @@ impl BTree {
 
         self.root = match stored.as_slice() {
             [(id, _)] => *id,
-            _ => pager.store(Node::internal(&child_refs(&stored)).page())?,
+            _ => pager.store(Node::internal(&build_child_refs(&stored)).page())?,
         };
         Ok(())
     }
@@ -170,7 +170,7 @@ fn insert_into(
         &read(pager, node_id)?,
         child_index,
         1,
-        &child_refs(&stored),
+        &build_child_refs(&stored),
     )))
 }
 
@@ -189,7 +189,7 @@ fn store_split(
         .collect()
 }
 
-fn child_refs(stored: &[(PageId, Node<Vec<u8>>)]) -> Vec<ChildRef<'_>> {
+fn build_child_refs(stored: &[(PageId, Node<Vec<u8>>)]) -> Vec<ChildRef<'_>> {
     stored
         .iter()
         .map(|(id, piece)| ChildRef {
@@ -245,7 +245,7 @@ fn remove_from(
         &read(pager, node_id)?,
         child_index,
         1,
-        &child_refs(&stored),
+        &build_child_refs(&stored),
     )))
 }
 
@@ -264,7 +264,7 @@ fn merge_with_sibling(
     if index > 0 {
         let left = read(pager, parent.child(index - 1))?;
 
-        if fits_merged(&left, updated)? {
+        if can_merge(&left, updated)? {
             return Ok(Some((index - 1, Node::merge(&left, updated))));
         }
     }
@@ -272,7 +272,7 @@ fn merge_with_sibling(
     if index + 1 < parent.key_count() {
         let right = read(pager, parent.child(index + 1))?;
 
-        if fits_merged(updated, &right)? {
+        if can_merge(updated, &right)? {
             return Ok(Some((index, Node::merge(updated, &right))));
         }
     }
@@ -306,7 +306,7 @@ fn store_merged(
     ))
 }
 
-fn fits_merged(left: &Node<impl AsRef<[u8]>>, right: &Node<impl AsRef<[u8]>>) -> Result<bool> {
+fn can_merge(left: &Node<impl AsRef<[u8]>>, right: &Node<impl AsRef<[u8]>>) -> Result<bool> {
     if left.node_type() != right.node_type() {
         return Err(Error::Corrupt);
     }
@@ -319,8 +319,8 @@ mod tests {
     use super::*;
     use crate::pager::memory::MemoryPager;
     use crate::test_helpers::{
-        Entry, assert_get, assert_tree_empty, assert_tree_matches, long_key, tree_height,
-        val_of_size,
+        Entry, assert_get, assert_tree_empty, assert_tree_matches, build_long_key,
+        build_val_of_size, measure_tree_height,
     };
 
     const NUMBERED: usize = 2000;
@@ -589,7 +589,7 @@ mod tests {
     fn insert_should_store_max_size_key_and_value() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
-        let entry = Entry::new(&long_key(1), val_of_size(MAX_VAL_SIZE));
+        let entry = Entry::new(&build_long_key(1), build_val_of_size(MAX_VAL_SIZE));
 
         tree.insert(&mut memory, &entry.key, &entry.val, UpdateMode::Upsert)
             .unwrap();
@@ -606,7 +606,7 @@ mod tests {
             tree.insert(
                 &mut memory,
                 format!("big{i:02}").as_bytes(),
-                val_of_size(MAX_VAL_SIZE),
+                build_val_of_size(MAX_VAL_SIZE),
                 UpdateMode::Upsert,
             )
             .unwrap();
@@ -626,22 +626,32 @@ mod tests {
     #[test]
     fn insert_should_split_when_update_grows_value() {
         let expected = [
-            Entry::new(b"a", val_of_size(2000)),
-            Entry::new(b"b", val_of_size(3000)),
+            Entry::new(b"a", build_val_of_size(2000)),
+            Entry::new(b"b", build_val_of_size(3000)),
         ];
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
-        tree.insert(&mut memory, b"a", val_of_size(2000), UpdateMode::Upsert)
-            .unwrap();
-        tree.insert(&mut memory, b"b", val_of_size(10), UpdateMode::Upsert)
+        tree.insert(
+            &mut memory,
+            b"a",
+            build_val_of_size(2000),
+            UpdateMode::Upsert,
+        )
+        .unwrap();
+        tree.insert(&mut memory, b"b", build_val_of_size(10), UpdateMode::Upsert)
             .unwrap();
         assert_eq!(
             read(&memory, tree.root).unwrap().node_type(),
             NodeType::Leaf
         );
 
-        tree.insert(&mut memory, b"b", val_of_size(3000), UpdateMode::Upsert)
-            .unwrap();
+        tree.insert(
+            &mut memory,
+            b"b",
+            build_val_of_size(3000),
+            UpdateMode::Upsert,
+        )
+        .unwrap();
 
         assert_eq!(
             read(&memory, tree.root).unwrap().node_type(),
@@ -653,19 +663,34 @@ mod tests {
     #[test]
     fn insert_should_split_leaf_in_three() {
         let expected = [
-            Entry::new(b"a", val_of_size(2000)),
-            Entry::new(b"b", val_of_size(3000)),
-            Entry::new(b"c", val_of_size(2000)),
+            Entry::new(b"a", build_val_of_size(2000)),
+            Entry::new(b"b", build_val_of_size(3000)),
+            Entry::new(b"c", build_val_of_size(2000)),
         ];
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
-        tree.insert(&mut memory, b"a", val_of_size(2000), UpdateMode::Upsert)
-            .unwrap();
-        tree.insert(&mut memory, b"c", val_of_size(2000), UpdateMode::Upsert)
-            .unwrap();
+        tree.insert(
+            &mut memory,
+            b"a",
+            build_val_of_size(2000),
+            UpdateMode::Upsert,
+        )
+        .unwrap();
+        tree.insert(
+            &mut memory,
+            b"c",
+            build_val_of_size(2000),
+            UpdateMode::Upsert,
+        )
+        .unwrap();
 
-        tree.insert(&mut memory, b"b", val_of_size(3000), UpdateMode::Upsert)
-            .unwrap();
+        tree.insert(
+            &mut memory,
+            b"b",
+            build_val_of_size(3000),
+            UpdateMode::Upsert,
+        )
+        .unwrap();
 
         let root = read(&memory, tree.root).unwrap();
         assert_eq!(root.node_type(), NodeType::Internal);
@@ -708,7 +733,7 @@ mod tests {
 
         let long_entries = insert_long_keys(&mut tree, &mut memory);
 
-        assert!(tree_height(&tree, &memory) >= 3);
+        assert!(measure_tree_height(&tree, &memory) >= 3);
         assert_tree_matches(&tree, &memory, &long_entries);
     }
 
@@ -755,7 +780,7 @@ mod tests {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
         let numbered = insert_numbered(&mut tree, &mut memory);
-        assert!(tree_height(&tree, &memory) >= 2);
+        assert!(measure_tree_height(&tree, &memory) >= 2);
 
         assert!(!tree.remove(&mut memory, b"key00500x").unwrap());
 
@@ -767,7 +792,7 @@ mod tests {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
         let numbered = insert_numbered(&mut tree, &mut memory);
-        assert!(tree_height(&tree, &memory) >= 2);
+        assert!(measure_tree_height(&tree, &memory) >= 2);
 
         assert!(!tree.remove(&mut memory, b"zzz").unwrap());
 
@@ -880,7 +905,7 @@ mod tests {
 
         remove_descending(&mut tree, &mut memory, &numbered);
 
-        assert_eq!(tree_height(&tree, &memory), 1);
+        assert_eq!(measure_tree_height(&tree, &memory), 1);
         assert_tree_matches(&tree, &memory, &[]);
     }
 
@@ -903,7 +928,7 @@ mod tests {
 
         remove_ascending(&mut tree, &mut memory, &long_entries);
 
-        assert_eq!(tree_height(&tree, &memory), 1);
+        assert_eq!(measure_tree_height(&tree, &memory), 1);
         assert_tree_matches(&tree, &memory, &[]);
     }
 
@@ -926,7 +951,7 @@ mod tests {
 
         remove_descending(&mut tree, &mut memory, &long_entries);
 
-        assert_eq!(tree_height(&tree, &memory), 1);
+        assert_eq!(measure_tree_height(&tree, &memory), 1);
         assert_tree_matches(&tree, &memory, &[]);
     }
 
@@ -943,7 +968,7 @@ mod tests {
 
         tree.remove(&mut memory, b"m").unwrap();
 
-        assert_eq!(tree_height(&tree, &memory), 1);
+        assert_eq!(measure_tree_height(&tree, &memory), 1);
         assert_tree_matches(&tree, &memory, &[]);
     }
 
@@ -951,23 +976,23 @@ mod tests {
     fn remove_should_keep_middle_child_between_full_siblings() {
         let left = [
             Entry::new(b"", b""),
-            Entry::new(b"a", val_of_size(3000)),
-            Entry::new(b"a2", val_of_size(200)),
+            Entry::new(b"a", build_val_of_size(3000)),
+            Entry::new(b"a2", build_val_of_size(200)),
         ];
         let middle = [
-            Entry::new(b"b", val_of_size(900)),
-            Entry::new(b"b2", val_of_size(10)),
+            Entry::new(b"b", build_val_of_size(900)),
+            Entry::new(b"b2", build_val_of_size(10)),
         ];
         let right = [
-            Entry::new(b"c", val_of_size(3000)),
-            Entry::new(b"c2", val_of_size(200)),
+            Entry::new(b"c", build_val_of_size(3000)),
+            Entry::new(b"c2", build_val_of_size(200)),
         ];
         let expected = [
-            Entry::new(b"a", val_of_size(3000)),
-            Entry::new(b"a2", val_of_size(200)),
-            Entry::new(b"b", val_of_size(900)),
-            Entry::new(b"c", val_of_size(3000)),
-            Entry::new(b"c2", val_of_size(200)),
+            Entry::new(b"a", build_val_of_size(3000)),
+            Entry::new(b"a2", build_val_of_size(200)),
+            Entry::new(b"b", build_val_of_size(900)),
+            Entry::new(b"c", build_val_of_size(3000)),
+            Entry::new(b"c2", build_val_of_size(200)),
         ];
         let mut memory = MemoryPager::new();
         let leaves = [
@@ -989,17 +1014,17 @@ mod tests {
     fn remove_should_keep_last_child_next_to_full_left_sibling() {
         let left = [
             Entry::new(b"", b""),
-            Entry::new(b"a", val_of_size(3000)),
-            Entry::new(b"a2", val_of_size(200)),
+            Entry::new(b"a", build_val_of_size(3000)),
+            Entry::new(b"a2", build_val_of_size(200)),
         ];
         let last = [
-            Entry::new(b"b", val_of_size(900)),
-            Entry::new(b"b2", val_of_size(10)),
+            Entry::new(b"b", build_val_of_size(900)),
+            Entry::new(b"b2", build_val_of_size(10)),
         ];
         let expected = [
-            Entry::new(b"a", val_of_size(3000)),
-            Entry::new(b"a2", val_of_size(200)),
-            Entry::new(b"b", val_of_size(900)),
+            Entry::new(b"a", build_val_of_size(3000)),
+            Entry::new(b"a2", build_val_of_size(200)),
+            Entry::new(b"b", build_val_of_size(900)),
         ];
         let mut memory = MemoryPager::new();
         let leaves = [
@@ -1029,7 +1054,7 @@ mod tests {
 
         tree.remove(&mut memory, b"00001").unwrap();
 
-        assert_eq!(tree_height(&tree, &memory), 3);
+        assert_eq!(measure_tree_height(&tree, &memory), 3);
         assert_eq!(read(&memory, tree.root).unwrap().key_count(), 3);
         assert_tree_matches(&tree, &memory, &growing);
     }
@@ -1044,11 +1069,11 @@ mod tests {
             root: store_internal(&mut memory, &leaves),
         };
 
-        assert_eq!(tree_height(&tree, &memory), 2);
+        assert_eq!(measure_tree_height(&tree, &memory), 2);
 
         tree.remove(&mut memory, b"00001").unwrap();
 
-        assert_eq!(tree_height(&tree, &memory), 3);
+        assert_eq!(measure_tree_height(&tree, &memory), 3);
         assert_tree_matches(&tree, &memory, &growing);
     }
 
@@ -1071,7 +1096,9 @@ mod tests {
     }
 
     fn insert_long_keys(tree: &mut BTree, memory: &mut MemoryPager) -> Vec<Entry> {
-        let long_entries: Vec<Entry> = (0..LONG).map(|i| Entry::new(&long_key(i), b"")).collect();
+        let long_entries: Vec<Entry> = (0..LONG)
+            .map(|i| Entry::new(&build_long_key(i), b""))
+            .collect();
 
         for entry in &long_entries {
             tree.insert(memory, &entry.key, &entry.val, UpdateMode::Upsert)
@@ -1094,8 +1121,10 @@ mod tests {
     }
 
     fn store_growing_key_leaves(memory: &mut MemoryPager) -> (Vec<PageId>, Vec<Entry>) {
-        let mut growing: Vec<Entry> = (1..=5).map(|i| Entry::new(&long_key(i), b"")).collect();
-        growing[0].val = val_of_size(100).to_vec();
+        let mut growing: Vec<Entry> = (1..=5)
+            .map(|i| Entry::new(&build_long_key(i), b""))
+            .collect();
+        growing[0].val = build_val_of_size(100).to_vec();
 
         let mut leaves = vec![store_leaf(
             memory,
