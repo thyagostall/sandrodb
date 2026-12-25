@@ -17,56 +17,61 @@ enum { MANY = 2000, REWRITE_KEYS = 500, ROUNDS = 4 };
 static char dir[] = "/tmp/sandrodb-kv-XXXXXX";
 static char path[64];
 
-static void test_new_database_is_empty(void);
-static void test_deleting_every_key_leaves_empty_database(void);
-static void test_set_then_get(void);
-static void test_data_survives_reopen(void);
-static void test_delete_survives_reopen(void);
-static void test_many_keys_survive_reopen(void);
-static void test_invalid_key_is_rejected(void);
-static void test_meta_page_layout(void);
-static void test_open_rejects_wrong_magic(void);
-static void test_open_rejects_truncated_file(void);
-static void test_open_fails_in_missing_directory(void);
-static void test_failed_set_keeps_old_value(void);
-static void test_set_works_after_failure_clears(void);
-static void test_failed_set_is_gone_after_reopen(void);
-static void test_file_stops_growing_under_rewrites(void);
-static void test_reused_pages_survive_reopen(void);
-static void test_free_list_survives_reopen(void);
-static void test_failed_set_restores_free_list(void);
+static void test_del_should_reject_invalid_key(void);
+static void test_del_should_persist_delete(void);
+static void test_del_should_leave_empty_database_when_all_keys_deleted(void);
+static void test_get_should_return_set_value(void);
+static void test_open_should_fail_in_missing_directory(void);
+static void test_open_should_reject_wrong_magic(void);
+static void test_open_should_reject_truncated_file(void);
+static void test_open_should_create_empty_database(void);
+static void test_set_should_reject_invalid_key(void);
+static void test_set_should_persist_value(void);
+static void test_set_should_persist_many_keys(void);
+static void test_set_should_write_meta_page(void);
+static void test_set_should_keep_old_value_on_failure(void);
+static void test_set_should_not_persist_failed_value(void);
+static void test_set_should_work_after_failure_clears(void);
+static void test_set_should_restore_free_list_on_failure(void);
+static void test_set_should_reuse_pages(void);
+static void test_set_should_persist_reused_pages(void);
+static void test_set_should_reuse_pages_after_reopen(void);
 
 static void reset_file(void);
 static void write_meta(const char *magic, uint64_t root, uint64_t flushed);
 static void assert_kv_get(kv *db, const char *key, const char *val);
 static int vassourate_writes(kv *db);
+static void unvassourate_writes(kv *db, int saved_fd);
 static void rewrite_keys(kv *db, int round);
 static void assert_keys_from_round(kv *db, int round);
 static off_t file_size(kv *db);
-static void unvassourate_writes(kv *db, int saved_fd);
 
 int main(void) {
     assert(mkdtemp(dir) != NULL);
     snprintf(path, sizeof path, "%s/db", dir);
 
-    test_new_database_is_empty();
-    test_deleting_every_key_leaves_empty_database();
-    test_set_then_get();
-    test_data_survives_reopen();
-    test_delete_survives_reopen();
-    test_many_keys_survive_reopen();
-    test_invalid_key_is_rejected();
-    test_meta_page_layout();
-    test_open_rejects_wrong_magic();
-    test_open_rejects_truncated_file();
-    test_open_fails_in_missing_directory();
-    test_failed_set_keeps_old_value();
-    test_set_works_after_failure_clears();
-    test_failed_set_is_gone_after_reopen();
-    test_file_stops_growing_under_rewrites();
-    test_reused_pages_survive_reopen();
-    test_free_list_survives_reopen();
-    test_failed_set_restores_free_list();
+    test_del_should_reject_invalid_key();
+    test_del_should_persist_delete();
+    test_del_should_leave_empty_database_when_all_keys_deleted();
+
+    test_get_should_return_set_value();
+
+    test_open_should_fail_in_missing_directory();
+    test_open_should_reject_wrong_magic();
+    test_open_should_reject_truncated_file();
+    test_open_should_create_empty_database();
+
+    test_set_should_reject_invalid_key();
+    test_set_should_persist_value();
+    test_set_should_persist_many_keys();
+    test_set_should_write_meta_page();
+    test_set_should_keep_old_value_on_failure();
+    test_set_should_not_persist_failed_value();
+    test_set_should_work_after_failure_clears();
+    test_set_should_restore_free_list_on_failure();
+    test_set_should_reuse_pages();
+    test_set_should_persist_reused_pages();
+    test_set_should_reuse_pages_after_reopen();
 
     reset_file();
     rmdir(dir);
@@ -75,65 +80,18 @@ int main(void) {
     return 0;
 }
 
-static void test_new_database_is_empty(void) {
-    kv db;
-
-    reset_file();
-
-    assert(kv_open(&db, path) == KV_OK);
-
-    assert_tree_empty(&db.tree);
-
-    kv_close(&db);
-}
-
-static void test_deleting_every_key_leaves_empty_database(void) {
-    kv db;
-
-    reset_file();
-    assert(kv_open(&db, path) == KV_OK);
-    assert(kv_set(&db, str("a"), str("1")) == KV_OK);
-    assert(kv_del(&db, str("a")) == KV_OK);
-    kv_close(&db);
-
-    assert(kv_open(&db, path) == KV_OK);
-
-    assert_tree_empty(&db.tree);
-
-    kv_close(&db);
-}
-
-static void test_set_then_get(void) {
+static void test_del_should_reject_invalid_key(void) {
     kv db;
 
     reset_file();
     assert(kv_open(&db, path) == KV_OK);
 
-    assert(kv_set(&db, str("a"), str("1")) == KV_OK);
-
-    assert_kv_get(&db, "a", "1");
+    assert(kv_del(&db, str("")) == KV_KEY_INVALID);
 
     kv_close(&db);
 }
 
-static void test_data_survives_reopen(void) {
-    kv db;
-
-    reset_file();
-    assert(kv_open(&db, path) == KV_OK);
-    assert(kv_set(&db, str("a"), str("1")) == KV_OK);
-    assert(kv_set(&db, str("b"), str("2")) == KV_OK);
-    kv_close(&db);
-
-    assert(kv_open(&db, path) == KV_OK);
-
-    assert_kv_get(&db, "a", "1");
-    assert_kv_get(&db, "b", "2");
-
-    kv_close(&db);
-}
-
-static void test_delete_survives_reopen(void) {
+static void test_del_should_persist_delete(void) {
     kv db;
     slice found;
 
@@ -152,7 +110,100 @@ static void test_delete_survives_reopen(void) {
     kv_close(&db);
 }
 
-static void test_many_keys_survive_reopen(void) {
+static void test_del_should_leave_empty_database_when_all_keys_deleted(void) {
+    kv db;
+
+    reset_file();
+    assert(kv_open(&db, path) == KV_OK);
+    assert(kv_set(&db, str("a"), str("1")) == KV_OK);
+    assert(kv_del(&db, str("a")) == KV_OK);
+    kv_close(&db);
+
+    assert(kv_open(&db, path) == KV_OK);
+
+    assert_tree_empty(&db.tree);
+
+    kv_close(&db);
+}
+
+static void test_get_should_return_set_value(void) {
+    kv db;
+
+    reset_file();
+    assert(kv_open(&db, path) == KV_OK);
+
+    assert(kv_set(&db, str("a"), str("1")) == KV_OK);
+
+    assert_kv_get(&db, "a", "1");
+
+    kv_close(&db);
+}
+
+static void test_open_should_fail_in_missing_directory(void) {
+    kv db;
+
+    assert(kv_open(&db, "/tmp/sandrodb-missing-dir/db") == KV_IO_ERROR);
+}
+
+static void test_open_should_reject_wrong_magic(void) {
+    kv db;
+
+    reset_file();
+    write_meta("NotADB!!", 1, 2);
+
+    assert(kv_open(&db, path) == KV_BAD_FILE);
+}
+
+static void test_open_should_reject_truncated_file(void) {
+    kv db;
+
+    reset_file();
+    write_meta(KV_MAGIC, 1, 100);
+
+    assert(kv_open(&db, path) == KV_BAD_FILE);
+}
+
+static void test_open_should_create_empty_database(void) {
+    kv db;
+
+    reset_file();
+
+    assert(kv_open(&db, path) == KV_OK);
+
+    assert_tree_empty(&db.tree);
+
+    kv_close(&db);
+}
+
+static void test_set_should_reject_invalid_key(void) {
+    kv db;
+
+    reset_file();
+    assert(kv_open(&db, path) == KV_OK);
+
+    assert(kv_set(&db, str(""), str("1")) == KV_KEY_INVALID);
+
+    kv_close(&db);
+}
+
+static void test_set_should_persist_value(void) {
+    kv db;
+
+    reset_file();
+    assert(kv_open(&db, path) == KV_OK);
+    assert(kv_set(&db, str("a"), str("1")) == KV_OK);
+    assert(kv_set(&db, str("b"), str("2")) == KV_OK);
+    kv_close(&db);
+
+    assert(kv_open(&db, path) == KV_OK);
+
+    assert_kv_get(&db, "a", "1");
+    assert_kv_get(&db, "b", "2");
+
+    kv_close(&db);
+}
+
+static void test_set_should_persist_many_keys(void) {
     char key[16];
     char val[16];
     kv db;
@@ -181,19 +232,7 @@ static void test_many_keys_survive_reopen(void) {
     kv_close(&db);
 }
 
-static void test_invalid_key_is_rejected(void) {
-    kv db;
-
-    reset_file();
-    assert(kv_open(&db, path) == KV_OK);
-
-    assert(kv_set(&db, str(""), str("1")) == KV_KEY_INVALID);
-    assert(kv_del(&db, str("")) == KV_KEY_INVALID);
-
-    kv_close(&db);
-}
-
-static void test_meta_page_layout(void) {
+static void test_set_should_write_meta_page(void) {
     uint8_t meta[KV_META_SIZE];
     kv db;
 
@@ -215,31 +254,7 @@ static void test_meta_page_layout(void) {
     kv_close(&db);
 }
 
-static void test_open_rejects_wrong_magic(void) {
-    kv db;
-
-    reset_file();
-    write_meta("NotADB!!", 1, 2);
-
-    assert(kv_open(&db, path) == KV_BAD_FILE);
-}
-
-static void test_open_rejects_truncated_file(void) {
-    kv db;
-
-    reset_file();
-    write_meta(KV_MAGIC, 1, 100);
-
-    assert(kv_open(&db, path) == KV_BAD_FILE);
-}
-
-static void test_open_fails_in_missing_directory(void) {
-    kv db;
-
-    assert(kv_open(&db, "/tmp/sandrodb-missing-dir/db") == KV_IO_ERROR);
-}
-
-static void test_failed_set_keeps_old_value(void) {
+static void test_set_should_keep_old_value_on_failure(void) {
     kv db;
 
     reset_file();
@@ -255,24 +270,7 @@ static void test_failed_set_keeps_old_value(void) {
     kv_close(&db);
 }
 
-static void test_set_works_after_failure_clears(void) {
-    kv db;
-
-    reset_file();
-    assert(kv_open(&db, path) == KV_OK);
-    assert(kv_set(&db, str("a"), str("1")) == KV_OK);
-    int saved_fd = vassourate_writes(&db);
-    assert(kv_set(&db, str("a"), str("2")) == KV_IO_ERROR);
-    unvassourate_writes(&db, saved_fd);
-
-    assert(kv_set(&db, str("a"), str("2")) == KV_OK);
-
-    assert_kv_get(&db, "a", "2");
-
-    kv_close(&db);
-}
-
-static void test_failed_set_is_gone_after_reopen(void) {
+static void test_set_should_not_persist_failed_value(void) {
     kv db;
     slice found;
 
@@ -294,7 +292,45 @@ static void test_failed_set_is_gone_after_reopen(void) {
     kv_close(&db);
 }
 
-static void test_file_stops_growing_under_rewrites(void) {
+static void test_set_should_work_after_failure_clears(void) {
+    kv db;
+
+    reset_file();
+    assert(kv_open(&db, path) == KV_OK);
+    assert(kv_set(&db, str("a"), str("1")) == KV_OK);
+    int saved_fd = vassourate_writes(&db);
+    assert(kv_set(&db, str("a"), str("2")) == KV_IO_ERROR);
+    unvassourate_writes(&db, saved_fd);
+
+    assert(kv_set(&db, str("a"), str("2")) == KV_OK);
+
+    assert_kv_get(&db, "a", "2");
+
+    kv_close(&db);
+}
+
+static void test_set_should_restore_free_list_on_failure(void) {
+    kv db;
+
+    reset_file();
+    assert(kv_open(&db, path) == KV_OK);
+    rewrite_keys(&db, 0);
+    rewrite_keys(&db, 1);
+    free_list before = db.free;
+    int saved_fd = vassourate_writes(&db);
+
+    assert(kv_set(&db, str("key00000"), str("new")) == KV_IO_ERROR);
+
+    assert(db.free.head_page == before.head_page);
+    assert(db.free.head_seq == before.head_seq);
+    assert(db.free.tail_page == before.tail_page);
+    assert(db.free.tail_seq == before.tail_seq);
+
+    unvassourate_writes(&db, saved_fd);
+    kv_close(&db);
+}
+
+static void test_set_should_reuse_pages(void) {
     kv db;
 
     reset_file();
@@ -312,7 +348,7 @@ static void test_file_stops_growing_under_rewrites(void) {
     kv_close(&db);
 }
 
-static void test_reused_pages_survive_reopen(void) {
+static void test_set_should_persist_reused_pages(void) {
     kv db;
 
     reset_file();
@@ -331,7 +367,7 @@ static void test_reused_pages_survive_reopen(void) {
     kv_close(&db);
 }
 
-static void test_free_list_survives_reopen(void) {
+static void test_set_should_reuse_pages_after_reopen(void) {
     kv db;
 
     reset_file();
@@ -347,30 +383,6 @@ static void test_free_list_survives_reopen(void) {
     }
 
     assert(file_size(&db) == size);
-
-    kv_close(&db);
-}
-
-static void test_failed_set_restores_free_list(void) {
-    kv db;
-
-    reset_file();
-    assert(kv_open(&db, path) == KV_OK);
-    rewrite_keys(&db, 0);
-    rewrite_keys(&db, 1);
-    free_list before = db.free;
-    int saved_fd = vassourate_writes(&db);
-
-    assert(kv_set(&db, str("key00000"), str("new")) == KV_IO_ERROR);
-
-    assert(db.free.head_page == before.head_page);
-    assert(db.free.head_seq == before.head_seq);
-    assert(db.free.tail_page == before.tail_page);
-    assert(db.free.tail_seq == before.tail_seq);
-
-    unvassourate_writes(&db, saved_fd);
-
-    assert(kv_set(&db, str("key00000"), str("new")) == KV_OK);
 
     kv_close(&db);
 }
