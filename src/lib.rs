@@ -1,4 +1,5 @@
 pub mod btree;
+pub mod database;
 pub mod error;
 pub mod free_list;
 pub mod kv;

@@ -1,6 +1,8 @@
+use serde::{Deserialize, Serialize};
+
 use crate::error::{Error, Result};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ValueType {
     Bytes,
     Int64,
@@ -18,13 +20,13 @@ pub struct Record {
     values: Vec<Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Column {
     pub name: String,
     pub value_type: ValueType,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableDef {
     name: String,
     columns: Vec<Column>,
@@ -107,12 +109,42 @@ impl TableDef {
         &self.name
     }
 
+    pub fn prefix(&self) -> u32 {
+        self.prefix
+    }
+
+    pub(crate) fn with_prefix(mut self, prefix: u32) -> TableDef {
+        self.prefix = prefix;
+        self
+    }
+
     pub fn primary_key_values(&self, record: &Record) -> Result<Vec<Value>> {
         values_in_order(record, self.primary_key_columns())
     }
 
     pub fn row_values(&self, record: &Record) -> Result<Vec<Value>> {
         values_in_order(record, &self.columns)
+    }
+
+    pub fn encode_row(&self, row_values: &[Value]) -> (Vec<u8>, Vec<u8>) {
+        let (primary_key_values, values) = row_values.split_at(self.primary_key_column_count);
+
+        (
+            self.encode_key(primary_key_values),
+            self.encode_values(values),
+        )
+    }
+
+    pub fn decode_row(&self, primary_key_values: Vec<Value>, encoded: &[u8]) -> Result<Record> {
+        let values = primary_key_values
+            .into_iter()
+            .chain(self.decode_values(encoded)?);
+        let columns = self.columns.iter().map(|column| column.name.clone());
+
+        Ok(Record {
+            columns: columns.collect(),
+            values: values.collect(),
+        })
     }
 
     pub fn encode_key(&self, primary_key_values: &[Value]) -> Vec<u8> {
@@ -133,10 +165,10 @@ impl TableDef {
     }
 
     pub fn decode_values(&self, mut encoded: &[u8]) -> Result<Vec<Value>> {
-        let non_key_columns = self.non_key_columns();
-        let mut values = Vec::with_capacity(non_key_columns.len());
+        let value_columns = self.value_columns();
+        let mut values = Vec::with_capacity(value_columns.len());
 
-        for column in non_key_columns {
+        for column in value_columns {
             let (value, rest) = read_value(encoded, column.value_type)?;
 
             values.push(value);
@@ -154,7 +186,7 @@ impl TableDef {
         &self.columns[..self.primary_key_column_count]
     }
 
-    fn non_key_columns(&self) -> &[Column] {
+    fn value_columns(&self) -> &[Column] {
         &self.columns[self.primary_key_column_count..]
     }
 }
@@ -243,6 +275,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decode_row_should_return_record_in_schema_order() {
+        let table = build_table();
+        let (_, encoded) = table.encode_row(&[bytes("a"), int64(1), bytes("x"), int64(9)]);
+
+        let record = table
+            .decode_row(vec![bytes("a"), int64(1)], &encoded)
+            .unwrap();
+
+        assert_eq!(
+            record,
+            Record::new()
+                .add_bytes("k1", b"a")
+                .add_int64("k2", 1)
+                .add_bytes("v1", b"x")
+                .add_int64("v2", 9)
+        );
+    }
+
+    #[test]
     fn decode_values_should_reject_truncated_bytes() {
         let table = build_table();
         let mut encoded = table.encode_values(&[bytes("hello"), int64(1)]);
@@ -307,6 +358,17 @@ mod tests {
         assert_eq!(key[4..6], 2u16.to_le_bytes());
         assert_eq!(&key[6..8], b"ab");
         assert_eq!(key[8..], 1i64.to_le_bytes());
+    }
+
+    #[test]
+    fn encode_row_should_put_primary_key_in_key() {
+        let table = build_table();
+        let row_values = [bytes("a"), int64(1), bytes("x"), int64(9)];
+
+        let (key, encoded) = table.encode_row(&row_values);
+
+        assert_eq!(key, table.encode_key(&row_values[..2]));
+        assert_eq!(encoded, table.encode_values(&row_values[2..]));
     }
 
     #[test]
@@ -480,10 +542,9 @@ mod tests {
             Column::new("v1", ValueType::Bytes),
             Column::new("v2", ValueType::Int64),
         ];
-        let mut table = TableDef::new("t1", columns, 2).unwrap();
+        let table = TableDef::new("t1", columns, 2).unwrap();
 
-        table.prefix = 0x01020304;
-        table
+        table.with_prefix(0x01020304)
     }
 
     fn primary_key_record() -> Record {

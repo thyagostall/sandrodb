@@ -12,6 +12,8 @@ pub enum Error {
     ExtraColumn(String),
     DuplicateColumn(String),
     WrongType(String),
+    TableNotFound(String),
+    TableExists(String),
     Io(io::Error),
 }
 
@@ -29,6 +31,8 @@ impl fmt::Display for Error {
             Error::ExtraColumn(column) => write!(f, "extra column {column}"),
             Error::DuplicateColumn(column) => write!(f, "column {column} given twice"),
             Error::WrongType(column) => write!(f, "wrong type for column {column}"),
+            Error::TableNotFound(table) => write!(f, "table {table} does not exist"),
+            Error::TableExists(table) => write!(f, "table {table} already exists"),
             Error::Io(error) => write!(f, "I/O error: {error}"),
         }
     }
