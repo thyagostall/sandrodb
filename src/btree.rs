@@ -2,6 +2,10 @@ use crate::error::{Error, Result};
 use crate::node::{ChildRef, HEADER_SIZE, MAX_KEY_SIZE, MAX_VAL_SIZE, Node, NodeType, PAGE_SIZE};
 use crate::pager::{PageId, Pager};
 
+mod cursor;
+
+pub use cursor::{BTreeCursor, Comparison};
+
 const MAX_HEIGHT: usize = 64;
 
 pub struct BTree {
@@ -47,7 +51,7 @@ impl BTree {
                     .map(|index| node.into_val(index)));
             }
 
-            node = read(pager, node.child(find_child(&node, key)?))?;
+            node = read(pager, node.child(find_less_equal(&node, key)?))?;
         }
 
         Err(Error::Corrupt)
@@ -128,7 +132,7 @@ fn val_is_valid(val: &[u8]) -> bool {
     val.len() <= MAX_VAL_SIZE
 }
 
-fn find_child(node: &Node<&[u8]>, key: &[u8]) -> Result<usize> {
+fn find_less_equal(node: &Node<&[u8]>, key: &[u8]) -> Result<usize> {
     match node.find_position(key) {
         Ok(index) => Ok(index),
         Err(0) => Err(Error::Corrupt),
@@ -158,7 +162,7 @@ fn insert_into(
         return Err(Error::Corrupt);
     }
 
-    let child_index = find_child(&node, key)?;
+    let child_index = find_less_equal(&node, key)?;
     let child_id = node.child(child_index);
 
     let Some(child) = insert_into(pager, child_id, key, val, mode, depth + 1)? else {
@@ -218,7 +222,7 @@ fn remove_from(
         return Err(Error::Corrupt);
     }
 
-    let child_index = find_child(&node, key)?;
+    let child_index = find_less_equal(&node, key)?;
     let child_id = node.child(child_index);
     let only_child = node.key_count() == 1;
 
@@ -319,12 +323,12 @@ mod tests {
     use super::*;
     use crate::pager::memory::MemoryPager;
     use crate::test_helpers::{
-        Entry, assert_get, assert_tree_empty, assert_tree_matches, build_long_key,
-        build_val_of_size, measure_tree_height,
+        Entry, NUMBERED_ENTRY_COUNT, assert_get, assert_tree_empty, assert_tree_matches,
+        build_long_key, build_val_of_size, insert_numbered_entries, measure_tree_height,
+        store_internal, store_leaf, store_self_pointing_page,
     };
 
-    const NUMBERED: usize = 2000;
-    const LONG: usize = 60;
+    const LONG_ENTRY_COUNT: usize = 60;
 
     #[test]
     fn create_should_make_empty_tree() {
@@ -338,13 +342,7 @@ mod tests {
     #[test]
     fn get_should_fail_on_pointer_cycle() {
         let mut memory = MemoryPager::new();
-        let first = memory.store(&[0; PAGE_SIZE]).unwrap();
-        let cycle = Node::internal(&[ChildRef {
-            id: first,
-            key: b"",
-        }]);
-        *memory.get_mut(first).unwrap() = *cycle.page();
-        let tree = BTree::open(first);
+        let tree = BTree::open(store_self_pointing_page(&mut memory));
 
         assert!(matches!(tree.get(&memory, b"a"), Err(Error::Corrupt)));
     }
@@ -491,7 +489,7 @@ mod tests {
     fn insert_should_skip_missing_key_in_update_only_mode_in_deep_tree() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
-        let numbered = insert_numbered(&mut tree, &mut memory);
+        let numbered_entries = insert_numbered_entries(&mut tree, &mut memory);
         let root = tree.root();
 
         let written = tree
@@ -500,7 +498,7 @@ mod tests {
 
         assert!(!written);
         assert_eq!(tree.root(), root);
-        assert_tree_matches(&tree, &memory, &numbered);
+        assert_tree_matches(&tree, &memory, &numbered_entries);
     }
 
     #[test]
@@ -703,7 +701,7 @@ mod tests {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
 
-        insert_numbered(&mut tree, &mut memory);
+        insert_numbered_entries(&mut tree, &mut memory);
 
         assert_eq!(
             read(&memory, tree.root).unwrap().node_type(),
@@ -716,9 +714,9 @@ mod tests {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
 
-        let numbered = insert_numbered(&mut tree, &mut memory);
+        let numbered_entries = insert_numbered_entries(&mut tree, &mut memory);
 
-        for entry in &numbered {
+        for entry in &numbered_entries {
             assert_eq!(
                 tree.get(&memory, &entry.key).unwrap(),
                 Some(entry.val.as_slice())
@@ -779,24 +777,24 @@ mod tests {
     fn remove_should_return_false_for_key_between_keys_in_deep_tree() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
-        let numbered = insert_numbered(&mut tree, &mut memory);
+        let numbered_entries = insert_numbered_entries(&mut tree, &mut memory);
         assert!(measure_tree_height(&tree, &memory) >= 2);
 
         assert!(!tree.remove(&mut memory, b"key00500x").unwrap());
 
-        assert_tree_matches(&tree, &memory, &numbered);
+        assert_tree_matches(&tree, &memory, &numbered_entries);
     }
 
     #[test]
     fn remove_should_return_false_for_key_after_all_in_deep_tree() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
-        let numbered = insert_numbered(&mut tree, &mut memory);
+        let numbered_entries = insert_numbered_entries(&mut tree, &mut memory);
         assert!(measure_tree_height(&tree, &memory) >= 2);
 
         assert!(!tree.remove(&mut memory, b"zzz").unwrap());
 
-        assert_tree_matches(&tree, &memory, &numbered);
+        assert_tree_matches(&tree, &memory, &numbered_entries);
     }
 
     #[test]
@@ -836,7 +834,7 @@ mod tests {
     fn remove_should_remove_first_key_of_leaf() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
-        let mut expected = insert_numbered(&mut tree, &mut memory);
+        let mut expected = insert_numbered_entries(&mut tree, &mut memory);
         let root = read(&memory, tree.root).unwrap();
         let first_key = read(&memory, root.child(1)).unwrap().key(0).to_vec();
         let index = expected
@@ -854,31 +852,32 @@ mod tests {
     fn remove_should_let_key_be_inserted_again() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
-        let numbered = insert_numbered(&mut tree, &mut memory);
-        tree.remove(&mut memory, &numbered[1000].key).unwrap();
+        let numbered_entries = insert_numbered_entries(&mut tree, &mut memory);
+        tree.remove(&mut memory, &numbered_entries[1000].key)
+            .unwrap();
 
         tree.insert(
             &mut memory,
-            &numbered[1000].key,
-            &numbered[1000].val,
+            &numbered_entries[1000].key,
+            &numbered_entries[1000].val,
             UpdateMode::Upsert,
         )
         .unwrap();
 
-        assert_tree_matches(&tree, &memory, &numbered);
+        assert_tree_matches(&tree, &memory, &numbered_entries);
     }
 
     #[test]
     fn remove_should_leave_empty_tree_after_removing_all_keys() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
-        let numbered = insert_numbered(&mut tree, &mut memory);
+        let numbered_entries = insert_numbered_entries(&mut tree, &mut memory);
         assert_eq!(
             read(&memory, tree.root).unwrap().node_type(),
             NodeType::Internal
         );
 
-        for entry in &numbered {
+        for entry in &numbered_entries {
             tree.remove(&mut memory, &entry.key).unwrap();
         }
 
@@ -890,20 +889,28 @@ mod tests {
     fn remove_should_keep_remaining_keys_when_removing_descending() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
-        let numbered = insert_numbered(&mut tree, &mut memory);
+        let numbered_entries = insert_numbered_entries(&mut tree, &mut memory);
 
-        remove_descending(&mut tree, &mut memory, &numbered[NUMBERED / 2..]);
+        remove_descending(
+            &mut tree,
+            &mut memory,
+            &numbered_entries[NUMBERED_ENTRY_COUNT / 2..],
+        );
 
-        assert_tree_matches(&tree, &memory, &numbered[..NUMBERED / 2]);
+        assert_tree_matches(
+            &tree,
+            &memory,
+            &numbered_entries[..NUMBERED_ENTRY_COUNT / 2],
+        );
     }
 
     #[test]
     fn remove_should_shrink_tree_when_removing_all_descending() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
-        let numbered = insert_numbered(&mut tree, &mut memory);
+        let numbered_entries = insert_numbered_entries(&mut tree, &mut memory);
 
-        remove_descending(&mut tree, &mut memory, &numbered);
+        remove_descending(&mut tree, &mut memory, &numbered_entries);
 
         assert_eq!(measure_tree_height(&tree, &memory), 1);
         assert_tree_matches(&tree, &memory, &[]);
@@ -915,9 +922,13 @@ mod tests {
         let mut tree = BTree::create(&mut memory).unwrap();
         let long_entries = insert_long_keys(&mut tree, &mut memory);
 
-        remove_ascending(&mut tree, &mut memory, &long_entries[..LONG / 2]);
+        remove_ascending(
+            &mut tree,
+            &mut memory,
+            &long_entries[..LONG_ENTRY_COUNT / 2],
+        );
 
-        assert_tree_matches(&tree, &memory, &long_entries[LONG / 2..]);
+        assert_tree_matches(&tree, &memory, &long_entries[LONG_ENTRY_COUNT / 2..]);
     }
 
     #[test]
@@ -938,9 +949,13 @@ mod tests {
         let mut tree = BTree::create(&mut memory).unwrap();
         let long_entries = insert_long_keys(&mut tree, &mut memory);
 
-        remove_descending(&mut tree, &mut memory, &long_entries[LONG / 2..]);
+        remove_descending(
+            &mut tree,
+            &mut memory,
+            &long_entries[LONG_ENTRY_COUNT / 2..],
+        );
 
-        assert_tree_matches(&tree, &memory, &long_entries[..LONG / 2]);
+        assert_tree_matches(&tree, &memory, &long_entries[..LONG_ENTRY_COUNT / 2]);
     }
 
     #[test]
@@ -1077,26 +1092,8 @@ mod tests {
         assert_tree_matches(&tree, &memory, &growing);
     }
 
-    fn insert_numbered(tree: &mut BTree, memory: &mut MemoryPager) -> Vec<Entry> {
-        let numbered: Vec<Entry> = (0..NUMBERED)
-            .map(|i| {
-                Entry::new(
-                    format!("key{i:05}").as_bytes(),
-                    format!("val{i:05}").as_bytes(),
-                )
-            })
-            .collect();
-
-        for entry in &numbered {
-            tree.insert(memory, &entry.key, &entry.val, UpdateMode::Upsert)
-                .unwrap();
-        }
-
-        numbered
-    }
-
     fn insert_long_keys(tree: &mut BTree, memory: &mut MemoryPager) -> Vec<Entry> {
-        let long_entries: Vec<Entry> = (0..LONG)
+        let long_entries: Vec<Entry> = (0..LONG_ENTRY_COUNT)
             .map(|i| Entry::new(&build_long_key(i), b""))
             .collect();
 
@@ -1143,28 +1140,5 @@ mod tests {
 
     fn store_sentinel_leaf(memory: &mut MemoryPager) -> PageId {
         store_leaf(memory, &[Entry::new(b"", b"")])
-    }
-
-    fn store_leaf(memory: &mut MemoryPager, entries: &[Entry]) -> PageId {
-        let entries: Vec<(&[u8], &[u8])> = entries
-            .iter()
-            .map(|entry| (entry.key.as_slice(), entry.val.as_slice()))
-            .collect();
-
-        memory.store(Node::leaf(&entries).page()).unwrap()
-    }
-
-    fn store_internal(memory: &mut MemoryPager, children: &[PageId]) -> PageId {
-        let first_keys: Vec<Vec<u8>> = children
-            .iter()
-            .map(|&child| read(memory, child).unwrap().key(0).to_vec())
-            .collect();
-        let children: Vec<ChildRef> = children
-            .iter()
-            .zip(&first_keys)
-            .map(|(&id, key)| ChildRef { id, key })
-            .collect();
-
-        memory.store(Node::internal(&children).page()).unwrap()
     }
 }

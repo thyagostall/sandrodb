@@ -2,10 +2,12 @@ use std::fs::File;
 
 use tempfile::{NamedTempFile, TempPath};
 
-use crate::btree::BTree;
-use crate::node::{MAX_KEY_SIZE, MAX_VAL_SIZE, Node, NodeType, PAGE_SIZE, Page};
+use crate::btree::{BTree, UpdateMode};
+use crate::node::{ChildRef, MAX_KEY_SIZE, MAX_VAL_SIZE, Node, NodeType, PAGE_SIZE, Page};
 use crate::pager::memory::MemoryPager;
 use crate::pager::{PageId, Pager};
+
+pub const NUMBERED_ENTRY_COUNT: usize = 2000;
 
 static ZERO_BYTES: [u8; MAX_VAL_SIZE] = [0; MAX_VAL_SIZE];
 
@@ -40,6 +42,24 @@ pub fn build_long_key(i: usize) -> Vec<u8> {
 
     key[..5].copy_from_slice(format!("{i:05}").as_bytes());
     key
+}
+
+pub fn insert_numbered_entries(tree: &mut BTree, memory: &mut MemoryPager) -> Vec<Entry> {
+    let numbered_entries: Vec<Entry> = (0..NUMBERED_ENTRY_COUNT)
+        .map(|number| {
+            Entry::new(
+                format!("key{number:05}").as_bytes(),
+                format!("val{number:05}").as_bytes(),
+            )
+        })
+        .collect();
+
+    for entry in &numbered_entries {
+        tree.insert(memory, &entry.key, &entry.val, UpdateMode::Upsert)
+            .unwrap();
+    }
+
+    numbered_entries
 }
 
 pub fn make_page(marker: u8) -> Page {
@@ -146,6 +166,40 @@ fn walk_node(walk: &mut TreeWalk, id: PageId, low: &[u8], high: Option<&[u8]>, d
         assert!(node.val(i).is_empty());
         walk_node(walk, node.child(i), node.key(i), child_high, depth + 1);
     }
+}
+
+pub fn store_self_pointing_page(memory: &mut MemoryPager) -> PageId {
+    let page_id = memory.store(&[0; PAGE_SIZE]).unwrap();
+    let self_pointing_node = Node::internal(&[ChildRef {
+        id: page_id,
+        key: b"",
+    }]);
+
+    *memory.get_mut(page_id).unwrap() = *self_pointing_node.page();
+    page_id
+}
+
+pub fn store_leaf(memory: &mut MemoryPager, entries: &[Entry]) -> PageId {
+    let entries: Vec<(&[u8], &[u8])> = entries
+        .iter()
+        .map(|entry| (entry.key.as_slice(), entry.val.as_slice()))
+        .collect();
+
+    memory.store(Node::leaf(&entries).page()).unwrap()
+}
+
+pub fn store_internal(memory: &mut MemoryPager, children: &[PageId]) -> PageId {
+    let first_keys: Vec<Vec<u8>> = children
+        .iter()
+        .map(|&child| read(memory, child).key(0).to_vec())
+        .collect();
+    let children: Vec<ChildRef> = children
+        .iter()
+        .zip(&first_keys)
+        .map(|(&id, key)| ChildRef { id, key })
+        .collect();
+
+    memory.store(Node::internal(&children).page()).unwrap()
 }
 
 pub fn temp_path() -> TempPath {

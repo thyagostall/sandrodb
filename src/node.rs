@@ -43,6 +43,7 @@ impl TryFrom<u16> for NodeType {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Node<B> {
     data: B,
 }
@@ -254,6 +255,12 @@ impl<'a> Node<&'a [u8]> {
         }
 
         Ok(node)
+    }
+
+    pub fn into_key(self, i: usize) -> &'a [u8] {
+        let (key_start, key_len, _) = self.kv_layout(i);
+
+        &self.data[key_start..key_start + key_len]
     }
 
     pub fn into_val(self, i: usize) -> &'a [u8] {
