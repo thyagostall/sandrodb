@@ -3,7 +3,7 @@ use std::path::Path;
 
 use crate::btree::{BTreeCursor, Comparison, InsertOutcome, RemoveOutcome, UpdateMode};
 use crate::error::{Error, Result};
-use crate::kv::Kv;
+use crate::kv::{Kv, KvTransaction};
 use crate::pager::file::FilePager;
 use crate::table::{Column, IndexId, Infinity, Record, TableDef, Value, ValueType};
 
@@ -17,6 +17,10 @@ pub struct Database {
     kv: Kv,
 }
 
+pub struct DatabaseTransaction<'a> {
+    kv_transaction: KvTransaction<'a>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     Ascending,
@@ -24,7 +28,7 @@ pub enum Direction {
 }
 
 pub struct Scanner<'a> {
-    kv: &'a Kv,
+    kv_transaction: &'a KvTransaction<'a>,
     cursor: BTreeCursor<'a, FilePager>,
     table_def: TableDef,
     index: IndexId,
@@ -41,6 +45,14 @@ impl Database {
         })
     }
 
+    pub fn begin(&mut self) -> DatabaseTransaction<'_> {
+        DatabaseTransaction {
+            kv_transaction: self.kv.begin(),
+        }
+    }
+}
+
+impl DatabaseTransaction<'_> {
     pub fn create_table(&mut self, table_def: TableDef) -> Result<()> {
         reject_reserved_name(table_def.name())?;
 
@@ -61,13 +73,13 @@ impl Database {
             );
 
         write_row(
-            &mut self.kv,
+            &mut self.kv_transaction,
             &build_meta_table_def(),
             counter_row,
             UpdateMode::Upsert,
         )?;
         write_row(
-            &mut self.kv,
+            &mut self.kv_transaction,
             &build_schema_table_def(),
             schema_row,
             UpdateMode::InsertOnly,
@@ -81,17 +93,25 @@ impl Database {
         let table_def = self.load_table_def(table)?;
         let schema_primary_key = Record::new().add_bytes("name", table.as_bytes());
 
-        delete_row(&mut self.kv, &build_schema_table_def(), &schema_primary_key)?;
+        delete_row(
+            &mut self.kv_transaction,
+            &build_schema_table_def(),
+            &schema_primary_key,
+        )?;
 
         while let Some(key) = self.find_first_key(&table_def)? {
-            self.kv.remove(&key)?;
+            self.kv_transaction.remove(&key)?;
         }
 
         Ok(())
     }
 
     pub fn get(&self, table: &str, primary_key: &Record) -> Result<Option<Record>> {
-        read_row(&self.kv, &self.load_table_def(table)?, primary_key)
+        read_row(
+            &self.kv_transaction,
+            &self.load_table_def(table)?,
+            primary_key,
+        )
     }
 
     pub fn scan(
@@ -149,8 +169,8 @@ impl Database {
         };
 
         Ok(Scanner {
-            kv: &self.kv,
-            cursor: self.kv.seek(&start_key, comparison)?,
+            kv_transaction: &self.kv_transaction,
+            cursor: self.kv_transaction.seek(&start_key, comparison)?,
             table_def,
             index,
             direction,
@@ -163,30 +183,53 @@ impl Database {
     pub fn insert(&mut self, table: &str, row: Record) -> Result<bool> {
         let table_def = self.load_table_def(table)?;
 
-        write_row(&mut self.kv, &table_def, row, UpdateMode::InsertOnly)
+        write_row(
+            &mut self.kv_transaction,
+            &table_def,
+            row,
+            UpdateMode::InsertOnly,
+        )
     }
 
     pub fn update(&mut self, table: &str, row: Record) -> Result<bool> {
         let table_def = self.load_table_def(table)?;
 
-        write_row(&mut self.kv, &table_def, row, UpdateMode::UpdateOnly)
+        write_row(
+            &mut self.kv_transaction,
+            &table_def,
+            row,
+            UpdateMode::UpdateOnly,
+        )
     }
 
     pub fn upsert(&mut self, table: &str, row: Record) -> Result<bool> {
         let table_def = self.load_table_def(table)?;
 
-        write_row(&mut self.kv, &table_def, row, UpdateMode::Upsert)
+        write_row(
+            &mut self.kv_transaction,
+            &table_def,
+            row,
+            UpdateMode::Upsert,
+        )
     }
 
     pub fn delete(&mut self, table: &str, primary_key: &Record) -> Result<bool> {
         let table_def = self.load_table_def(table)?;
 
-        delete_row(&mut self.kv, &table_def, primary_key)
+        delete_row(&mut self.kv_transaction, &table_def, primary_key)
+    }
+
+    pub fn commit(self) -> Result<()> {
+        self.kv_transaction.commit()
+    }
+
+    pub fn abort(self) {
+        self.kv_transaction.abort();
     }
 
     fn find_first_key(&self, table_def: &TableDef) -> Result<Option<Vec<u8>>> {
         let cursor = self
-            .kv
+            .kv_transaction
             .seek(&table_def.encode_start_key(), Comparison::GreaterEqual)?;
 
         let Some((key, _)) = cursor.current() else {
@@ -208,7 +251,12 @@ impl Database {
     fn find_table_def(&self, name: &str) -> Result<Option<TableDef>> {
         let primary_key = Record::new().add_bytes("name", name.as_bytes());
 
-        let Some(schema_row) = read_row(&self.kv, &build_schema_table_def(), &primary_key)? else {
+        let Some(schema_row) = read_row(
+            &self.kv_transaction,
+            &build_schema_table_def(),
+            &primary_key,
+        )?
+        else {
             return Ok(None);
         };
 
@@ -224,7 +272,9 @@ impl Database {
     fn read_next_prefix(&self) -> Result<u32> {
         let primary_key = Record::new().add_bytes("key", NEXT_PREFIX_KEY);
 
-        let Some(counter_row) = read_row(&self.kv, &build_meta_table_def(), &primary_key)? else {
+        let Some(counter_row) =
+            read_row(&self.kv_transaction, &build_meta_table_def(), &primary_key)?
+        else {
             return Ok(FIRST_USER_PREFIX);
         };
 
@@ -241,10 +291,14 @@ impl Database {
     }
 }
 
-fn read_row(kv: &Kv, table_def: &TableDef, primary_key: &Record) -> Result<Option<Record>> {
+fn read_row(
+    kv_transaction: &KvTransaction,
+    table_def: &TableDef,
+    primary_key: &Record,
+) -> Result<Option<Record>> {
     let primary_key_values = table_def.extract_primary_key_values(primary_key)?;
 
-    let Some(encoded) = kv.get(&table_def.encode_key(&primary_key_values))? else {
+    let Some(encoded) = kv_transaction.get(&table_def.encode_key(&primary_key_values))? else {
         return Ok(None);
     };
 
@@ -261,15 +315,23 @@ fn reject_reserved_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn delete_row(kv: &mut Kv, table_def: &TableDef, primary_key: &Record) -> Result<bool> {
+fn delete_row(
+    kv_transaction: &mut KvTransaction,
+    table_def: &TableDef,
+    primary_key: &Record,
+) -> Result<bool> {
     let primary_key_values = table_def.extract_primary_key_values(primary_key)?;
     let key = table_def.encode_key(&primary_key_values);
 
-    let RemoveOutcome::Removed(old_val) = kv.remove(&key)? else {
+    let RemoveOutcome::Removed(old_val) = kv_transaction.remove(&key)? else {
         return Ok(false);
     };
 
-    remove_index_keys(kv, table_def, &table_def.decode_row_values(&key, &old_val)?)?;
+    remove_index_keys(
+        kv_transaction,
+        table_def,
+        &table_def.decode_row_values(&key, &old_val)?,
+    )?;
     Ok(true)
 }
 
@@ -306,33 +368,50 @@ fn encode_bound_key(
     })
 }
 
-fn write_row(kv: &mut Kv, table_def: &TableDef, row: Record, mode: UpdateMode) -> Result<bool> {
+fn write_row(
+    kv_transaction: &mut KvTransaction,
+    table_def: &TableDef,
+    row: Record,
+    mode: UpdateMode,
+) -> Result<bool> {
     let row_values = table_def.extract_row_values(&row)?;
     let (key, encoded) = table_def.encode_row(&row_values);
 
-    match kv.insert(&key, &encoded, mode)? {
+    match kv_transaction.insert(&key, &encoded, mode)? {
         InsertOutcome::Skipped => return Ok(false),
         InsertOutcome::Inserted => {}
         InsertOutcome::Updated(old_val) => {
-            remove_index_keys(kv, table_def, &table_def.decode_row_values(&key, &old_val)?)?;
+            remove_index_keys(
+                kv_transaction,
+                table_def,
+                &table_def.decode_row_values(&key, &old_val)?,
+            )?;
         }
     }
 
-    insert_index_keys(kv, table_def, &row_values)?;
+    insert_index_keys(kv_transaction, table_def, &row_values)?;
     Ok(true)
 }
 
-fn insert_index_keys(kv: &mut Kv, table_def: &TableDef, row_values: &[Value]) -> Result<()> {
+fn insert_index_keys(
+    kv_transaction: &mut KvTransaction,
+    table_def: &TableDef,
+    row_values: &[Value],
+) -> Result<()> {
     for index_key in table_def.encode_index_keys(row_values) {
-        kv.insert(&index_key, &[], UpdateMode::Upsert)?;
+        kv_transaction.insert(&index_key, &[], UpdateMode::Upsert)?;
     }
 
     Ok(())
 }
 
-fn remove_index_keys(kv: &mut Kv, table_def: &TableDef, row_values: &[Value]) -> Result<()> {
+fn remove_index_keys(
+    kv_transaction: &mut KvTransaction,
+    table_def: &TableDef,
+    row_values: &[Value],
+) -> Result<()> {
     for index_key in table_def.encode_index_keys(row_values) {
-        kv.remove(&index_key)?;
+        kv_transaction.remove(&index_key)?;
     }
 
     Ok(())
@@ -409,7 +488,7 @@ impl Scanner<'_> {
         }
 
         let row_key = self.table_def.encode_key(&primary_key_values);
-        let row_val = self.kv.get(&row_key)?.ok_or(Error::Corrupt)?;
+        let row_val = self.kv_transaction.get(&row_key)?.ok_or(Error::Corrupt)?;
 
         self.table_def
             .decode_row(primary_key_values, row_val)
@@ -440,14 +519,73 @@ mod tests {
     use std::ops::Bound::{Excluded, Included, Unbounded};
 
     use super::*;
+    use crate::node::MAX_KEY_SIZE;
     use crate::test_helpers::temp_path;
+
+    #[test]
+    fn abort_should_discard_row_and_index_keys() {
+        let path = temp_path();
+        let mut db = open_database_with_indexed_users(&path);
+        let mut tx = db.begin();
+        tx.insert("users", build_user_row("ana", 30)).unwrap();
+
+        tx.abort();
+
+        let tx = db.begin();
+        assert_eq!(
+            tx.get("users", &build_user_primary_key("ana")).unwrap(),
+            None
+        );
+        assert!(collect_age_index_keys(&tx).is_empty());
+    }
+
+    #[test]
+    fn commit_should_fail_after_failed_index_key_insert() {
+        let path = temp_path();
+        let mut db = open_database_with_indexed_users(&path);
+        let name = "a".repeat(MAX_KEY_SIZE - 6);
+        let mut tx = db.begin();
+        let inserted = tx.insert("users", build_user_row(&name, 30));
+
+        assert!(matches!(inserted, Err(Error::KeyInvalid)));
+        assert!(matches!(tx.commit(), Err(Error::TransactionAborted)));
+
+        let tx = db.begin();
+        assert_eq!(
+            tx.get("users", &build_user_primary_key(&name)).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn commit_should_persist_row_and_index_keys() {
+        let path = temp_path();
+        let mut db = open_database_with_indexed_users(&path);
+        let mut tx = db.begin();
+        tx.insert("users", build_user_row("ana", 30)).unwrap();
+        tx.commit().unwrap();
+        drop(db);
+
+        let mut db = Database::open(&path).unwrap();
+        let tx = db.begin();
+
+        assert_eq!(
+            tx.get("users", &build_user_primary_key("ana")).unwrap(),
+            Some(build_user_row("ana", 30))
+        );
+        assert_eq!(
+            collect_age_index_keys(&tx),
+            [build_age_index_key("ana", 30)]
+        );
+    }
 
     #[test]
     fn create_table_should_reject_reserved_name() {
         let path = temp_path();
         let mut db = Database::open(&path).unwrap();
+        let mut tx = db.begin();
 
-        let created = db.create_table(build_users_table_def("@users"));
+        let created = tx.create_table(build_users_table_def("@users"));
 
         assert!(matches!(created, Err(Error::InvalidSchema(_))));
     }
@@ -456,9 +594,10 @@ mod tests {
     fn create_table_should_reject_existing_table() {
         let path = temp_path();
         let mut db = Database::open(&path).unwrap();
-        db.create_table(build_users_table_def("users")).unwrap();
+        let mut tx = db.begin();
+        tx.create_table(build_users_table_def("users")).unwrap();
 
-        let created = db.create_table(build_users_table_def("users"));
+        let created = tx.create_table(build_users_table_def("users"));
 
         assert!(matches!(created, Err(Error::TableExists(table)) if table == "users"));
     }
@@ -467,11 +606,12 @@ mod tests {
     fn create_table_should_start_prefixes_at_first_user_prefix() {
         let path = temp_path();
         let mut db = Database::open(&path).unwrap();
+        let mut tx = db.begin();
 
-        db.create_table(build_users_table_def("users")).unwrap();
+        tx.create_table(build_users_table_def("users")).unwrap();
 
         assert_eq!(
-            db.load_table_def("users").unwrap().prefix(),
+            tx.load_table_def("users").unwrap().prefix(),
             FIRST_USER_PREFIX
         );
     }
@@ -480,12 +620,13 @@ mod tests {
     fn create_table_should_give_each_table_its_own_prefix() {
         let path = temp_path();
         let mut db = Database::open(&path).unwrap();
+        let mut tx = db.begin();
 
-        db.create_table(build_users_table_def("users")).unwrap();
-        db.create_table(build_users_table_def("admins")).unwrap();
+        tx.create_table(build_users_table_def("users")).unwrap();
+        tx.create_table(build_users_table_def("admins")).unwrap();
 
         assert_eq!(
-            db.load_table_def("admins").unwrap().prefix(),
+            tx.load_table_def("admins").unwrap().prefix(),
             FIRST_USER_PREFIX + 1
         );
     }
@@ -494,11 +635,12 @@ mod tests {
     fn create_table_should_give_indexes_prefixes_after_table() {
         let path = temp_path();
         let mut db = Database::open(&path).unwrap();
+        let mut tx = db.begin();
 
-        db.create_table(build_indexed_users_table_def("users"))
+        tx.create_table(build_indexed_users_table_def("users"))
             .unwrap();
 
-        let table_def = db.load_table_def("users").unwrap();
+        let table_def = tx.load_table_def("users").unwrap();
         let index_keys =
             table_def.encode_index_keys(&[Value::Bytes(b"ana".to_vec()), Value::Int64(30)]);
 
@@ -509,13 +651,14 @@ mod tests {
     fn create_table_should_start_next_table_after_index_prefixes() {
         let path = temp_path();
         let mut db = Database::open(&path).unwrap();
+        let mut tx = db.begin();
 
-        db.create_table(build_indexed_users_table_def("users"))
+        tx.create_table(build_indexed_users_table_def("users"))
             .unwrap();
-        db.create_table(build_users_table_def("admins")).unwrap();
+        tx.create_table(build_users_table_def("admins")).unwrap();
 
         assert_eq!(
-            db.load_table_def("admins").unwrap().prefix(),
+            tx.load_table_def("admins").unwrap().prefix(),
             FIRST_USER_PREFIX + 2
         );
     }
@@ -524,13 +667,14 @@ mod tests {
     fn create_table_should_keep_rows_of_tables_apart() {
         let path = temp_path();
         let mut db = Database::open(&path).unwrap();
-        db.create_table(build_users_table_def("users")).unwrap();
-        db.create_table(build_users_table_def("admins")).unwrap();
+        let mut tx = db.begin();
+        tx.create_table(build_users_table_def("users")).unwrap();
+        tx.create_table(build_users_table_def("admins")).unwrap();
 
-        db.insert("users", build_user_row("ana", 30)).unwrap();
+        tx.insert("users", build_user_row("ana", 30)).unwrap();
 
         assert_eq!(
-            db.get("admins", &build_user_primary_key("ana")).unwrap(),
+            tx.get("admins", &build_user_primary_key("ana")).unwrap(),
             None
         );
     }
@@ -539,13 +683,16 @@ mod tests {
     fn create_table_should_keep_indexes_after_reopen() {
         let path = temp_path();
         let mut db = Database::open(&path).unwrap();
-        db.create_table(build_indexed_users_table_def("users"))
+        let mut tx = db.begin();
+        tx.create_table(build_indexed_users_table_def("users"))
             .unwrap();
+        tx.commit().unwrap();
         drop(db);
-        let db = Database::open(&path).unwrap();
+        let mut db = Database::open(&path).unwrap();
+        let tx = db.begin();
 
         assert_eq!(
-            db.load_table_def("users").unwrap(),
+            tx.load_table_def("users").unwrap(),
             build_indexed_users_table_def("users").with_prefix(FIRST_USER_PREFIX)
         );
     }
@@ -554,11 +701,14 @@ mod tests {
     fn create_table_should_keep_schema_after_reopen() {
         let path = temp_path();
         let mut db = Database::open(&path).unwrap();
-        db.create_table(build_users_table_def("users")).unwrap();
+        let mut tx = db.begin();
+        tx.create_table(build_users_table_def("users")).unwrap();
+        tx.commit().unwrap();
         drop(db);
         let mut db = Database::open(&path).unwrap();
+        let mut tx = db.begin();
 
-        let inserted = db.insert("users", build_user_row("ana", 30)).unwrap();
+        let inserted = tx.insert("users", build_user_row("ana", 30)).unwrap();
 
         assert!(inserted);
     }
@@ -567,8 +717,9 @@ mod tests {
     fn delete_should_fail_for_unknown_table() {
         let path = temp_path();
         let mut db = Database::open(&path).unwrap();
+        let mut tx = db.begin();
 
-        let deleted = db.delete("users", &build_user_primary_key("ana"));
+        let deleted = tx.delete("users", &build_user_primary_key("ana"));
 
         assert!(matches!(deleted, Err(Error::TableNotFound(table)) if table == "users"));
     }
@@ -577,8 +728,9 @@ mod tests {
     fn delete_should_return_false_for_missing_row() {
         let path = temp_path();
         let mut db = open_database_with_users(&path);
+        let mut tx = db.begin();
 
-        let deleted = db.delete("users", &build_user_primary_key("ana")).unwrap();
+        let deleted = tx.delete("users", &build_user_primary_key("ana")).unwrap();
 
         assert!(!deleted);
     }
@@ -587,13 +739,14 @@ mod tests {
     fn delete_should_remove_row() {
         let path = temp_path();
         let mut db = open_database_with_users(&path);
-        db.insert("users", build_user_row("ana", 30)).unwrap();
+        let mut tx = db.begin();
+        tx.insert("users", build_user_row("ana", 30)).unwrap();
 
-        let deleted = db.delete("users", &build_user_primary_key("ana")).unwrap();
+        let deleted = tx.delete("users", &build_user_primary_key("ana")).unwrap();
 
         assert!(deleted);
         assert_eq!(
-            db.get("users", &build_user_primary_key("ana")).unwrap(),
+            tx.get("users", &build_user_primary_key("ana")).unwrap(),
             None
         );
     }
@@ -602,19 +755,21 @@ mod tests {
     fn delete_should_remove_index_keys() {
         let path = temp_path();
         let mut db = open_database_with_indexed_users(&path);
-        db.insert("users", build_user_row("ana", 30)).unwrap();
+        let mut tx = db.begin();
+        tx.insert("users", build_user_row("ana", 30)).unwrap();
 
-        db.delete("users", &build_user_primary_key("ana")).unwrap();
+        tx.delete("users", &build_user_primary_key("ana")).unwrap();
 
-        assert!(collect_age_index_keys(&db).is_empty());
+        assert!(collect_age_index_keys(&tx).is_empty());
     }
 
     #[test]
     fn drop_table_should_reject_reserved_name() {
         let path = temp_path();
         let mut db = Database::open(&path).unwrap();
+        let mut tx = db.begin();
 
-        let dropped = db.drop_table("@table");
+        let dropped = tx.drop_table("@table");
 
         assert!(matches!(dropped, Err(Error::InvalidSchema(_))));
     }
@@ -623,8 +778,9 @@ mod tests {
     fn drop_table_should_fail_for_unknown_table() {
         let path = temp_path();
         let mut db = Database::open(&path).unwrap();
+        let mut tx = db.begin();
 
-        let dropped = db.drop_table("users");
+        let dropped = tx.drop_table("users");
 
         assert!(matches!(dropped, Err(Error::TableNotFound(table)) if table == "users"));
     }
@@ -633,11 +789,12 @@ mod tests {
     fn drop_table_should_remove_schema() {
         let path = temp_path();
         let mut db = open_database_with_users(&path);
+        let mut tx = db.begin();
 
-        db.drop_table("users").unwrap();
+        tx.drop_table("users").unwrap();
 
         assert!(matches!(
-            db.get("users", &build_user_primary_key("a")),
+            tx.get("users", &build_user_primary_key("a")),
             Err(Error::TableNotFound(_))
         ));
     }
@@ -646,34 +803,37 @@ mod tests {
     fn drop_table_should_remove_rows() {
         let path = temp_path();
         let mut db = open_database_with_five_users(&path);
-        let table_def = db.load_table_def("users").unwrap();
+        let mut tx = db.begin();
+        let table_def = tx.load_table_def("users").unwrap();
 
-        db.drop_table("users").unwrap();
+        tx.drop_table("users").unwrap();
 
-        assert_eq!(db.find_first_key(&table_def).unwrap(), None);
+        assert_eq!(tx.find_first_key(&table_def).unwrap(), None);
     }
 
     #[test]
     fn drop_table_should_remove_index_keys() {
         let path = temp_path();
         let mut db = open_database_with_indexed_users(&path);
-        db.insert("users", build_user_row("ana", 30)).unwrap();
+        let mut tx = db.begin();
+        tx.insert("users", build_user_row("ana", 30)).unwrap();
 
-        db.drop_table("users").unwrap();
+        tx.drop_table("users").unwrap();
 
-        assert!(collect_age_index_keys(&db).is_empty());
+        assert!(collect_age_index_keys(&tx).is_empty());
     }
 
     #[test]
     fn drop_table_should_keep_rows_of_other_tables() {
         let path = temp_path();
         let mut db = open_database_with_five_users(&path);
-        db.create_table(build_users_table_def("admins")).unwrap();
-        db.insert("admins", build_user_row("a", 1)).unwrap();
+        let mut tx = db.begin();
+        tx.create_table(build_users_table_def("admins")).unwrap();
+        tx.insert("admins", build_user_row("a", 1)).unwrap();
 
-        db.drop_table("users").unwrap();
+        tx.drop_table("users").unwrap();
 
-        let scanner = db
+        let scanner = tx
             .scan("admins", Unbounded, Unbounded, Direction::Ascending)
             .unwrap();
         assert_eq!(collect_user_names(scanner), ["a"]);
@@ -683,13 +843,16 @@ mod tests {
     fn drop_table_should_keep_table_dropped_after_reopen() {
         let path = temp_path();
         let mut db = open_database_with_five_users(&path);
-        db.drop_table("users").unwrap();
+        let mut tx = db.begin();
+        tx.drop_table("users").unwrap();
+        tx.commit().unwrap();
         drop(db);
 
-        let db = Database::open(&path).unwrap();
+        let mut db = Database::open(&path).unwrap();
+        let tx = db.begin();
 
         assert!(matches!(
-            db.get("users", &build_user_primary_key("a")),
+            tx.get("users", &build_user_primary_key("a")),
             Err(Error::TableNotFound(_))
         ));
     }
@@ -698,11 +861,12 @@ mod tests {
     fn drop_table_should_let_table_be_created_again_empty() {
         let path = temp_path();
         let mut db = open_database_with_five_users(&path);
-        db.drop_table("users").unwrap();
+        let mut tx = db.begin();
+        tx.drop_table("users").unwrap();
 
-        db.create_table(build_users_table_def("users")).unwrap();
+        tx.create_table(build_users_table_def("users")).unwrap();
 
-        let scanner = db
+        let scanner = tx
             .scan("users", Unbounded, Unbounded, Direction::Ascending)
             .unwrap();
         assert!(collect_user_names(scanner).is_empty());
@@ -711,9 +875,10 @@ mod tests {
     #[test]
     fn get_should_fail_for_unknown_table() {
         let path = temp_path();
-        let db = Database::open(&path).unwrap();
+        let mut db = Database::open(&path).unwrap();
+        let tx = db.begin();
 
-        let found = db.get("users", &build_user_primary_key("ana"));
+        let found = tx.get("users", &build_user_primary_key("ana"));
 
         assert!(matches!(found, Err(Error::TableNotFound(table)) if table == "users"));
     }
@@ -721,9 +886,10 @@ mod tests {
     #[test]
     fn get_should_reject_columns_outside_primary_key() {
         let path = temp_path();
-        let db = open_database_with_users(&path);
+        let mut db = open_database_with_users(&path);
+        let tx = db.begin();
 
-        let found = db.get("users", &build_user_row("ana", 30));
+        let found = tx.get("users", &build_user_row("ana", 30));
 
         assert!(matches!(found, Err(Error::ExtraColumn(column)) if column == "age"));
     }
@@ -731,9 +897,10 @@ mod tests {
     #[test]
     fn get_should_return_none_for_missing_row() {
         let path = temp_path();
-        let db = open_database_with_users(&path);
+        let mut db = open_database_with_users(&path);
+        let tx = db.begin();
 
-        let found = db.get("users", &build_user_primary_key("ana")).unwrap();
+        let found = tx.get("users", &build_user_primary_key("ana")).unwrap();
 
         assert_eq!(found, None);
     }
@@ -742,9 +909,10 @@ mod tests {
     fn get_should_return_full_row() {
         let path = temp_path();
         let mut db = open_database_with_users(&path);
-        db.insert("users", build_user_row("ana", 30)).unwrap();
+        let mut tx = db.begin();
+        tx.insert("users", build_user_row("ana", 30)).unwrap();
 
-        let found = db.get("users", &build_user_primary_key("ana")).unwrap();
+        let found = tx.get("users", &build_user_primary_key("ana")).unwrap();
 
         assert_eq!(found, Some(build_user_row("ana", 30)));
     }
@@ -753,8 +921,9 @@ mod tests {
     fn insert_should_reject_incomplete_row() {
         let path = temp_path();
         let mut db = open_database_with_users(&path);
+        let mut tx = db.begin();
 
-        let inserted = db.insert("users", build_user_primary_key("ana"));
+        let inserted = tx.insert("users", build_user_primary_key("ana"));
 
         assert!(matches!(inserted, Err(Error::MissingColumn(column)) if column == "age"));
     }
@@ -763,13 +932,14 @@ mod tests {
     fn insert_should_skip_existing_row() {
         let path = temp_path();
         let mut db = open_database_with_users(&path);
-        db.insert("users", build_user_row("ana", 30)).unwrap();
+        let mut tx = db.begin();
+        tx.insert("users", build_user_row("ana", 30)).unwrap();
 
-        let inserted = db.insert("users", build_user_row("ana", 31)).unwrap();
+        let inserted = tx.insert("users", build_user_row("ana", 31)).unwrap();
 
         assert!(!inserted);
         assert_eq!(
-            db.get("users", &build_user_primary_key("ana")).unwrap(),
+            tx.get("users", &build_user_primary_key("ana")).unwrap(),
             Some(build_user_row("ana", 30))
         );
     }
@@ -778,12 +948,13 @@ mod tests {
     fn insert_should_keep_index_keys_of_existing_row() {
         let path = temp_path();
         let mut db = open_database_with_indexed_users(&path);
-        db.insert("users", build_user_row("ana", 30)).unwrap();
+        let mut tx = db.begin();
+        tx.insert("users", build_user_row("ana", 30)).unwrap();
 
-        db.insert("users", build_user_row("ana", 31)).unwrap();
+        tx.insert("users", build_user_row("ana", 31)).unwrap();
 
         assert_eq!(
-            collect_age_index_keys(&db),
+            collect_age_index_keys(&tx),
             [build_age_index_key("ana", 30)]
         );
     }
@@ -792,12 +963,13 @@ mod tests {
     fn insert_should_add_new_row() {
         let path = temp_path();
         let mut db = open_database_with_users(&path);
+        let mut tx = db.begin();
 
-        let inserted = db.insert("users", build_user_row("ana", 30)).unwrap();
+        let inserted = tx.insert("users", build_user_row("ana", 30)).unwrap();
 
         assert!(inserted);
         assert_eq!(
-            db.get("users", &build_user_primary_key("ana")).unwrap(),
+            tx.get("users", &build_user_primary_key("ana")).unwrap(),
             Some(build_user_row("ana", 30))
         );
     }
@@ -806,11 +978,12 @@ mod tests {
     fn insert_should_add_index_keys() {
         let path = temp_path();
         let mut db = open_database_with_indexed_users(&path);
+        let mut tx = db.begin();
 
-        db.insert("users", build_user_row("ana", 30)).unwrap();
+        tx.insert("users", build_user_row("ana", 30)).unwrap();
 
         assert_eq!(
-            collect_age_index_keys(&db),
+            collect_age_index_keys(&tx),
             [build_age_index_key("ana", 30)]
         );
     }
@@ -819,13 +992,16 @@ mod tests {
     fn insert_should_keep_row_after_reopen() {
         let path = temp_path();
         let mut db = open_database_with_users(&path);
-        db.insert("users", build_user_row("ana", 30)).unwrap();
+        let mut tx = db.begin();
+        tx.insert("users", build_user_row("ana", 30)).unwrap();
+        tx.commit().unwrap();
         drop(db);
 
-        let db = Database::open(&path).unwrap();
+        let mut db = Database::open(&path).unwrap();
+        let tx = db.begin();
 
         assert_eq!(
-            db.get("users", &build_user_primary_key("ana")).unwrap(),
+            tx.get("users", &build_user_primary_key("ana")).unwrap(),
             Some(build_user_row("ana", 30))
         );
     }
@@ -833,9 +1009,10 @@ mod tests {
     #[test]
     fn scan_should_fail_for_unknown_table() {
         let path = temp_path();
-        let db = Database::open(&path).unwrap();
+        let mut db = Database::open(&path).unwrap();
+        let tx = db.begin();
 
-        let scanned = db.scan("users", Unbounded, Unbounded, Direction::Ascending);
+        let scanned = tx.scan("users", Unbounded, Unbounded, Direction::Ascending);
 
         assert!(matches!(scanned, Err(Error::TableNotFound(table)) if table == "users"));
     }
@@ -843,9 +1020,10 @@ mod tests {
     #[test]
     fn scan_should_reject_empty_bound() {
         let path = temp_path();
-        let db = open_database_with_users(&path);
+        let mut db = open_database_with_users(&path);
+        let tx = db.begin();
 
-        let scanned = db.scan(
+        let scanned = tx.scan(
             "users",
             Included(&Record::new()),
             Unbounded,
@@ -858,10 +1036,11 @@ mod tests {
     #[test]
     fn scan_should_reject_bound_without_index() {
         let path = temp_path();
-        let db = open_database_with_users(&path);
+        let mut db = open_database_with_users(&path);
+        let tx = db.begin();
         let bound = Record::new().add_int64("age", 30);
 
-        let scanned = db.scan("users", Included(&bound), Unbounded, Direction::Ascending);
+        let scanned = tx.scan("users", Included(&bound), Unbounded, Direction::Ascending);
 
         assert!(matches!(scanned, Err(Error::IndexNotFound(_))));
     }
@@ -869,11 +1048,12 @@ mod tests {
     #[test]
     fn scan_should_reject_bounds_on_different_indexes() {
         let path = temp_path();
-        let db = open_database_with_five_indexed_users(&path);
+        let mut db = open_database_with_five_indexed_users(&path);
+        let tx = db.begin();
         let low = build_user_primary_key("a");
         let high = Record::new().add_int64("age", 30);
 
-        let scanned = db.scan(
+        let scanned = tx.scan(
             "users",
             Included(&low),
             Included(&high),
@@ -886,10 +1066,11 @@ mod tests {
     #[test]
     fn scan_should_reject_wrong_type_in_index_bound() {
         let path = temp_path();
-        let db = open_database_with_five_indexed_users(&path);
+        let mut db = open_database_with_five_indexed_users(&path);
+        let tx = db.begin();
         let bound = Record::new().add_bytes("age", b"30");
 
-        let scanned = db.scan("users", Included(&bound), Unbounded, Direction::Ascending);
+        let scanned = tx.scan("users", Included(&bound), Unbounded, Direction::Ascending);
 
         assert!(matches!(scanned, Err(Error::WrongType(column)) if column == "age"));
     }
@@ -898,12 +1079,13 @@ mod tests {
     fn scan_should_fail_for_index_key_without_row() {
         let path = temp_path();
         let mut db = open_database_with_five_indexed_users(&path);
-        let table_def = db.load_table_def("users").unwrap();
+        let mut tx = db.begin();
+        let table_def = tx.load_table_def("users").unwrap();
         let row_key = table_def.encode_key(&[Value::Bytes(b"b".to_vec())]);
-        db.kv.remove(&row_key).unwrap();
+        tx.kv_transaction.remove(&row_key).unwrap();
         let bound = Record::new().add_int64("age", 10);
 
-        let mut scanner = db
+        let mut scanner = tx
             .scan("users", Included(&bound), Unbounded, Direction::Ascending)
             .unwrap();
 
@@ -913,9 +1095,10 @@ mod tests {
     #[test]
     fn scan_should_return_nothing_for_empty_table() {
         let path = temp_path();
-        let db = open_database_with_users(&path);
+        let mut db = open_database_with_users(&path);
+        let tx = db.begin();
 
-        let scanner = db
+        let scanner = tx
             .scan("users", Unbounded, Unbounded, Direction::Ascending)
             .unwrap();
 
@@ -925,9 +1108,10 @@ mod tests {
     #[test]
     fn scan_should_return_nothing_when_low_is_above_high() {
         let path = temp_path();
-        let db = open_database_with_five_users(&path);
+        let mut db = open_database_with_five_users(&path);
+        let tx = db.begin();
 
-        let scanner = db
+        let scanner = tx
             .scan(
                 "users",
                 Included(&build_user_primary_key("d")),
@@ -942,9 +1126,10 @@ mod tests {
     #[test]
     fn scan_should_return_full_rows() {
         let path = temp_path();
-        let db = open_database_with_five_users(&path);
+        let mut db = open_database_with_five_users(&path);
+        let tx = db.begin();
 
-        let mut scanner = db
+        let mut scanner = tx
             .scan(
                 "users",
                 Included(&build_user_primary_key("c")),
@@ -959,9 +1144,10 @@ mod tests {
     #[test]
     fn scan_should_return_all_rows_ascending() {
         let path = temp_path();
-        let db = open_database_with_five_users(&path);
+        let mut db = open_database_with_five_users(&path);
+        let tx = db.begin();
 
-        let scanner = db
+        let scanner = tx
             .scan("users", Unbounded, Unbounded, Direction::Ascending)
             .unwrap();
 
@@ -971,9 +1157,10 @@ mod tests {
     #[test]
     fn scan_should_return_all_rows_descending() {
         let path = temp_path();
-        let db = open_database_with_five_users(&path);
+        let mut db = open_database_with_five_users(&path);
+        let tx = db.begin();
 
-        let scanner = db
+        let scanner = tx
             .scan("users", Unbounded, Unbounded, Direction::Descending)
             .unwrap();
 
@@ -1056,10 +1243,11 @@ mod tests {
     fn scan_should_skip_rows_of_next_table_ascending() {
         let path = temp_path();
         let mut db = open_database_with_five_users(&path);
-        db.create_table(build_users_table_def("admins")).unwrap();
-        db.insert("admins", build_user_row("a", 1)).unwrap();
+        let mut tx = db.begin();
+        tx.create_table(build_users_table_def("admins")).unwrap();
+        tx.insert("admins", build_user_row("a", 1)).unwrap();
 
-        let scanner = db
+        let scanner = tx
             .scan("users", Unbounded, Unbounded, Direction::Ascending)
             .unwrap();
 
@@ -1070,10 +1258,11 @@ mod tests {
     fn scan_should_skip_rows_of_previous_table_descending() {
         let path = temp_path();
         let mut db = open_database_with_five_users(&path);
-        db.create_table(build_users_table_def("admins")).unwrap();
-        db.insert("admins", build_user_row("z", 1)).unwrap();
+        let mut tx = db.begin();
+        tx.create_table(build_users_table_def("admins")).unwrap();
+        tx.insert("admins", build_user_row("z", 1)).unwrap();
 
-        let scanner = db
+        let scanner = tx
             .scan("admins", Unbounded, Unbounded, Direction::Descending)
             .unwrap();
 
@@ -1084,15 +1273,16 @@ mod tests {
     fn scan_should_order_int64_primary_keys_by_value() {
         let path = temp_path();
         let mut db = Database::open(&path).unwrap();
+        let mut tx = db.begin();
         let columns = vec![Column::new("id", ValueType::Int64)];
-        db.create_table(TableDef::new("ids", columns, 1).unwrap())
+        tx.create_table(TableDef::new("ids", columns, 1).unwrap())
             .unwrap();
 
         for id in [256, -1, 1, i64::MIN, 0, i64::MAX, -256] {
-            db.insert("ids", Record::new().add_int64("id", id)).unwrap();
+            tx.insert("ids", Record::new().add_int64("id", id)).unwrap();
         }
 
-        let ids: Vec<Value> = db
+        let ids: Vec<Value> = tx
             .scan("ids", Unbounded, Unbounded, Direction::Ascending)
             .unwrap()
             .map(|row| row.unwrap().get("id").unwrap().clone())
@@ -1105,10 +1295,11 @@ mod tests {
     #[test]
     fn scan_should_return_full_rows_through_index() {
         let path = temp_path();
-        let db = open_database_with_five_indexed_users(&path);
+        let mut db = open_database_with_five_indexed_users(&path);
+        let tx = db.begin();
         let bound = Record::new().add_int64("age", 10);
 
-        let rows: Vec<Record> = db
+        let rows: Vec<Record> = tx
             .scan(
                 "users",
                 Included(&bound),
@@ -1213,12 +1404,13 @@ mod tests {
     fn update_should_skip_missing_row() {
         let path = temp_path();
         let mut db = open_database_with_users(&path);
+        let mut tx = db.begin();
 
-        let updated = db.update("users", build_user_row("ana", 30)).unwrap();
+        let updated = tx.update("users", build_user_row("ana", 30)).unwrap();
 
         assert!(!updated);
         assert_eq!(
-            db.get("users", &build_user_primary_key("ana")).unwrap(),
+            tx.get("users", &build_user_primary_key("ana")).unwrap(),
             None
         );
     }
@@ -1227,23 +1419,25 @@ mod tests {
     fn update_should_skip_index_keys_of_missing_row() {
         let path = temp_path();
         let mut db = open_database_with_indexed_users(&path);
+        let mut tx = db.begin();
 
-        db.update("users", build_user_row("ana", 30)).unwrap();
+        tx.update("users", build_user_row("ana", 30)).unwrap();
 
-        assert!(collect_age_index_keys(&db).is_empty());
+        assert!(collect_age_index_keys(&tx).is_empty());
     }
 
     #[test]
     fn update_should_replace_existing_row() {
         let path = temp_path();
         let mut db = open_database_with_users(&path);
-        db.insert("users", build_user_row("ana", 30)).unwrap();
+        let mut tx = db.begin();
+        tx.insert("users", build_user_row("ana", 30)).unwrap();
 
-        let updated = db.update("users", build_user_row("ana", 31)).unwrap();
+        let updated = tx.update("users", build_user_row("ana", 31)).unwrap();
 
         assert!(updated);
         assert_eq!(
-            db.get("users", &build_user_primary_key("ana")).unwrap(),
+            tx.get("users", &build_user_primary_key("ana")).unwrap(),
             Some(build_user_row("ana", 31))
         );
     }
@@ -1252,12 +1446,13 @@ mod tests {
     fn update_should_replace_index_keys() {
         let path = temp_path();
         let mut db = open_database_with_indexed_users(&path);
-        db.insert("users", build_user_row("ana", 30)).unwrap();
+        let mut tx = db.begin();
+        tx.insert("users", build_user_row("ana", 30)).unwrap();
 
-        db.update("users", build_user_row("ana", 31)).unwrap();
+        tx.update("users", build_user_row("ana", 31)).unwrap();
 
         assert_eq!(
-            collect_age_index_keys(&db),
+            collect_age_index_keys(&tx),
             [build_age_index_key("ana", 31)]
         );
     }
@@ -1266,12 +1461,13 @@ mod tests {
     fn upsert_should_add_missing_row() {
         let path = temp_path();
         let mut db = open_database_with_users(&path);
+        let mut tx = db.begin();
 
-        let upserted = db.upsert("users", build_user_row("ana", 30)).unwrap();
+        let upserted = tx.upsert("users", build_user_row("ana", 30)).unwrap();
 
         assert!(upserted);
         assert_eq!(
-            db.get("users", &build_user_primary_key("ana")).unwrap(),
+            tx.get("users", &build_user_primary_key("ana")).unwrap(),
             Some(build_user_row("ana", 30))
         );
     }
@@ -1280,13 +1476,14 @@ mod tests {
     fn upsert_should_replace_existing_row() {
         let path = temp_path();
         let mut db = open_database_with_users(&path);
-        db.insert("users", build_user_row("ana", 30)).unwrap();
+        let mut tx = db.begin();
+        tx.insert("users", build_user_row("ana", 30)).unwrap();
 
-        let upserted = db.upsert("users", build_user_row("ana", 31)).unwrap();
+        let upserted = tx.upsert("users", build_user_row("ana", 31)).unwrap();
 
         assert!(upserted);
         assert_eq!(
-            db.get("users", &build_user_primary_key("ana")).unwrap(),
+            tx.get("users", &build_user_primary_key("ana")).unwrap(),
             Some(build_user_row("ana", 31))
         );
     }
@@ -1295,57 +1492,63 @@ mod tests {
     fn upsert_should_replace_index_keys() {
         let path = temp_path();
         let mut db = open_database_with_indexed_users(&path);
-        db.insert("users", build_user_row("ana", 30)).unwrap();
+        let mut tx = db.begin();
+        tx.insert("users", build_user_row("ana", 30)).unwrap();
 
-        db.upsert("users", build_user_row("ana", 31)).unwrap();
+        tx.upsert("users", build_user_row("ana", 31)).unwrap();
 
         assert_eq!(
-            collect_age_index_keys(&db),
+            collect_age_index_keys(&tx),
             [build_age_index_key("ana", 31)]
         );
     }
 
     fn open_database_with_users(path: &Path) -> Database {
-        let mut db = Database::open(path).unwrap();
-
-        db.create_table(build_users_table_def("users")).unwrap();
-        db
+        open_database_with_table(path, build_users_table_def("users"), &[])
     }
 
     fn open_database_with_indexed_users(path: &Path) -> Database {
-        let mut db = Database::open(path).unwrap();
-        db.create_table(build_indexed_users_table_def("users"))
-            .unwrap();
-        db
+        open_database_with_table(path, build_indexed_users_table_def("users"), &[])
     }
 
     fn open_database_with_five_indexed_users(path: &Path) -> Database {
-        let mut db = open_database_with_indexed_users(path);
+        let users = [("c", 30), ("a", 20), ("e", 30), ("b", 10), ("d", 20)];
 
-        for (name, age) in [("c", 30), ("a", 20), ("e", 30), ("b", 10), ("d", 20)] {
-            db.insert("users", build_user_row(name, age)).unwrap();
-        }
-
-        db
+        open_database_with_table(path, build_indexed_users_table_def("users"), &users)
     }
 
     fn open_database_with_five_users(path: &Path) -> Database {
-        let mut db = open_database_with_users(path);
+        let users = [("c", 3), ("a", 1), ("e", 5), ("b", 2), ("d", 4)];
 
-        for (name, age) in [("c", 3), ("a", 1), ("e", 5), ("b", 2), ("d", 4)] {
-            db.insert("users", build_user_row(name, age)).unwrap();
+        open_database_with_table(path, build_users_table_def("users"), &users)
+    }
+
+    fn open_database_with_table(
+        path: &Path,
+        table_def: TableDef,
+        users: &[(&str, i64)],
+    ) -> Database {
+        let mut db = Database::open(path).unwrap();
+        let mut tx = db.begin();
+
+        tx.create_table(table_def).unwrap();
+
+        for &(name, age) in users {
+            tx.insert("users", build_user_row(name, age)).unwrap();
         }
 
+        tx.commit().unwrap();
         db
     }
 
     fn scan_five_users(low: Bound<&str>, high: Bound<&str>, direction: Direction) -> Vec<String> {
         let path = temp_path();
-        let db = open_database_with_five_users(&path);
+        let mut db = open_database_with_five_users(&path);
+        let tx = db.begin();
         let low_primary_key = low.map(build_user_primary_key);
         let high_primary_key = high.map(build_user_primary_key);
 
-        let scanner = db
+        let scanner = tx
             .scan(
                 "users",
                 low_primary_key.as_ref(),
@@ -1363,11 +1566,12 @@ mod tests {
         direction: Direction,
     ) -> Vec<String> {
         let path = temp_path();
-        let db = open_database_with_five_indexed_users(&path);
+        let mut db = open_database_with_five_indexed_users(&path);
+        let tx = db.begin();
         let low_bound = low.map(|age| Record::new().add_int64("age", age));
         let high_bound = high.map(|age| Record::new().add_int64("age", age));
 
-        let scanner = db
+        let scanner = tx
             .scan("users", low_bound.as_ref(), high_bound.as_ref(), direction)
             .unwrap();
 
@@ -1403,9 +1607,12 @@ mod tests {
         table_def.encode_index_keys(&row_values).remove(0)
     }
 
-    fn collect_age_index_keys(db: &Database) -> Vec<Vec<u8>> {
+    fn collect_age_index_keys(tx: &DatabaseTransaction) -> Vec<Vec<u8>> {
         let index_prefix = (FIRST_USER_PREFIX + 1).to_be_bytes();
-        let mut cursor = db.kv.seek(&index_prefix, Comparison::GreaterEqual).unwrap();
+        let mut cursor = tx
+            .kv_transaction
+            .seek(&index_prefix, Comparison::GreaterEqual)
+            .unwrap();
         let mut index_keys = Vec::new();
 
         while let Some((key, _)) = cursor.current() {

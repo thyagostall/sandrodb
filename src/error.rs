@@ -15,6 +15,7 @@ pub enum Error {
     TableNotFound(String),
     TableExists(String),
     IndexNotFound(String),
+    TransactionAborted,
     Io(io::Error),
 }
 
@@ -35,6 +36,7 @@ impl fmt::Display for Error {
             Error::TableNotFound(table) => write!(f, "table {table} does not exist"),
             Error::TableExists(table) => write!(f, "table {table} already exists"),
             Error::IndexNotFound(columns) => write!(f, "no index covers columns {columns}"),
+            Error::TransactionAborted => write!(f, "transaction was aborted by an earlier error"),
             Error::Io(error) => write!(f, "I/O error: {error}"),
         }
     }

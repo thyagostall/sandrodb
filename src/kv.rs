@@ -21,7 +21,20 @@ pub struct Kv {
     failed: bool,
 }
 
-#[derive(Clone, Copy)]
+pub struct KvTransaction<'a> {
+    kv: &'a mut Kv,
+    before: Meta,
+    state: TransactionState,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TransactionState {
+    Open,
+    Aborted,
+    Committed,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 struct Meta {
     root: PageId,
     flushed: u64,
@@ -50,45 +63,26 @@ impl Kv {
             Some(meta) => (meta.free, BTree::open(meta.root)),
         };
 
-        Ok(Kv {
+        let mut kv = Kv {
             pager,
             free,
             tree,
             failed: false,
-        })
+        };
+
+        if meta_on_disk.is_none() {
+            kv.write_pages_and_meta()?;
+        }
+
+        Ok(kv)
     }
 
-    pub fn get(&self, key: &[u8]) -> Result<Option<&[u8]>> {
-        self.tree.get(&self.pager, key)
-    }
-
-    pub fn seek(&self, key: &[u8], comparison: Comparison) -> Result<BTreeCursor<'_, FilePager>> {
-        self.tree.seek(&self.pager, key, comparison)
-    }
-
-    pub fn insert(&mut self, key: &[u8], val: &[u8], mode: UpdateMode) -> Result<InsertOutcome> {
-        let before = self.capture_meta();
-        let outcome = self.tree.insert(
-            &mut RecyclePager::new(&mut self.pager, &mut self.free),
-            key,
-            val,
-            mode,
-        );
-
-        self.commit_or_revert(before, outcome, |outcome| {
-            *outcome != InsertOutcome::Skipped
-        })
-    }
-
-    pub fn remove(&mut self, key: &[u8]) -> Result<RemoveOutcome> {
-        let before = self.capture_meta();
-        let outcome = self
-            .tree
-            .remove(&mut RecyclePager::new(&mut self.pager, &mut self.free), key);
-
-        self.commit_or_revert(before, outcome, |outcome| {
-            *outcome != RemoveOutcome::Skipped
-        })
+    pub fn begin(&mut self) -> KvTransaction<'_> {
+        KvTransaction {
+            before: self.capture_meta(),
+            kv: self,
+            state: TransactionState::Open,
+        }
     }
 
     fn capture_meta(&self) -> Meta {
@@ -99,41 +93,26 @@ impl Kv {
         }
     }
 
-    fn commit_or_revert<Outcome>(
-        &mut self,
-        before: Meta,
-        update: Result<Outcome>,
-        is_changed: fn(&Outcome) -> bool,
-    ) -> Result<Outcome> {
-        let outcome = match update {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                self.revert(before);
-                return Err(error);
-            }
-        };
-
-        if !is_changed(&outcome) {
-            return Ok(outcome);
-        }
-
+    fn write_changes(&mut self, before: Meta) -> io::Result<()> {
         if self.failed {
-            if let Err(error) = write_meta(self.pager.file(), before) {
-                self.revert(before);
-                return Err(error.into());
-            }
-
+            write_meta(self.pager.file(), before)?;
             self.failed = false;
         }
 
-        if let Err(error) = self.commit() {
-            self.revert(before);
+        if let Err(error) = self.write_pages_and_meta() {
             self.failed = true;
-            return Err(error.into());
+            return Err(error);
         }
 
         self.free.set_max_seq();
-        Ok(outcome)
+        Ok(())
+    }
+
+    fn write_pages_and_meta(&mut self) -> io::Result<()> {
+        self.pager.write()?;
+        self.pager.file().sync_all()?;
+
+        write_meta(self.pager.file(), self.capture_meta())
     }
 
     fn revert(&mut self, before: Meta) {
@@ -141,12 +120,82 @@ impl Kv {
         self.tree = BTree::open(before.root);
         self.free = before.free;
     }
+}
 
-    fn commit(&mut self) -> io::Result<()> {
-        self.pager.write()?;
-        self.pager.file().sync_all()?;
+impl KvTransaction<'_> {
+    pub fn get(&self, key: &[u8]) -> Result<Option<&[u8]>> {
+        self.reject_aborted()?;
+        self.kv.tree.get(&self.kv.pager, key)
+    }
 
-        write_meta(self.pager.file(), self.capture_meta())
+    pub fn seek(&self, key: &[u8], comparison: Comparison) -> Result<BTreeCursor<'_, FilePager>> {
+        self.reject_aborted()?;
+        self.kv.tree.seek(&self.kv.pager, key, comparison)
+    }
+
+    pub fn insert(&mut self, key: &[u8], val: &[u8], mode: UpdateMode) -> Result<InsertOutcome> {
+        self.reject_aborted()?;
+
+        let outcome = self.kv.tree.insert(
+            &mut RecyclePager::new(&mut self.kv.pager, &mut self.kv.free),
+            key,
+            val,
+            mode,
+        );
+
+        if outcome.is_err() {
+            self.state = TransactionState::Aborted;
+        }
+
+        outcome
+    }
+
+    pub fn remove(&mut self, key: &[u8]) -> Result<RemoveOutcome> {
+        self.reject_aborted()?;
+
+        let outcome = self.kv.tree.remove(
+            &mut RecyclePager::new(&mut self.kv.pager, &mut self.kv.free),
+            key,
+        );
+
+        if outcome.is_err() {
+            self.state = TransactionState::Aborted;
+        }
+
+        outcome
+    }
+
+    pub fn commit(mut self) -> Result<()> {
+        self.reject_aborted()?;
+
+        if self.kv.capture_meta() != self.before {
+            self.kv.write_changes(self.before)?;
+        }
+
+        self.state = TransactionState::Committed;
+        Ok(())
+    }
+
+    pub fn abort(self) {
+        drop(self);
+    }
+
+    fn reject_aborted(&self) -> Result<()> {
+        if self.state == TransactionState::Aborted {
+            return Err(Error::TransactionAborted);
+        }
+
+        Ok(())
+    }
+}
+
+impl Drop for KvTransaction<'_> {
+    fn drop(&mut self) {
+        if self.state == TransactionState::Committed {
+            return;
+        }
+
+        self.kv.revert(self.before);
     }
 }
 
@@ -187,7 +236,8 @@ fn write_meta(file: &File, meta_to_write: Meta) -> io::Result<()> {
 impl Meta {
     fn decode(page: &[u8; META_SIZE], file_size: u64) -> Result<Meta> {
         let (words, _) = page.as_chunks::<8>();
-        let fields: [u64; META_SIZE / 8] = std::array::from_fn(|i| u64::from_le_bytes(words[i]));
+        let fields: [u64; META_SIZE / 8] =
+            std::array::from_fn(|position| u64::from_le_bytes(words[position]));
         let [magic, version, root, flushed, free_list @ ..] = fields;
 
         let header_valid = magic == u64::from_le_bytes(*MAGIC) && version == FORMAT_VERSION;
@@ -242,136 +292,139 @@ mod tests {
     const ROUNDS: usize = 4;
 
     #[test]
-    fn get_should_fail_on_corrupt_page() {
-        let path = temp_path();
-        let mut db = Kv::open(&path).unwrap();
-        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
-        let root = db.tree.root();
-        drop(db);
-        corrupt_page(&path, root);
-
-        let db = Kv::open(&path).unwrap();
-
-        assert!(matches!(db.get(b"a"), Err(Error::Corrupt)));
-    }
-
-    #[test]
-    fn get_should_return_set_value() {
-        let path = temp_path();
-        let mut db = Kv::open(&path).unwrap();
-
-        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
-
-        assert_kv_get(&db, "a", "1");
-    }
-
-    #[test]
-    fn seek_should_find_next_key_after_reopen() {
+    fn abort_should_discard_inserts() {
         let path = temp_path();
         let mut kv = Kv::open(&path).unwrap();
-        kv.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
-        kv.insert(b"c", b"3", UpdateMode::Upsert).unwrap();
-        drop(kv);
-        let kv = Kv::open(&path).unwrap();
+        let mut tx = kv.begin();
+        tx.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
 
-        let cursor = kv.seek(b"b", Comparison::GreaterEqual).unwrap();
+        tx.abort();
 
-        assert_eq!(cursor.current(), Some((&b"c"[..], &b"3"[..])));
+        assert_eq!(kv.begin().get(b"a").unwrap(), None);
     }
 
     #[test]
-    fn insert_should_skip_commit_when_nothing_changes() {
+    fn abort_should_keep_committed_values() {
         let path = temp_path();
-        let mut db = Kv::open(&path).unwrap();
-        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
-        let meta_before = db.capture_meta().encode();
-        let size_before = read_file_size(&db);
+        let mut kv = Kv::open(&path).unwrap();
+        commit_insert(&mut kv, b"a", b"1");
+        let mut tx = kv.begin();
+        tx.insert(b"a", b"2", UpdateMode::Upsert).unwrap();
 
-        let outcome = db.insert(b"a", b"2", UpdateMode::InsertOnly).unwrap();
+        tx.abort();
+
+        assert_kv_get(&mut kv, "a", "1");
+    }
+
+    #[test]
+    fn commit_should_fail_after_failed_operation() {
+        let path = temp_path();
+        let mut kv = Kv::open(&path).unwrap();
+        let mut tx = kv.begin();
+        tx.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
+        tx.insert(b"", b"2", UpdateMode::Upsert).unwrap_err();
+
+        assert!(matches!(tx.commit(), Err(Error::TransactionAborted)));
+
+        assert_eq!(kv.begin().get(b"a").unwrap(), None);
+    }
+
+    #[test]
+    fn commit_should_skip_write_when_nothing_changes() {
+        let path = temp_path();
+        let mut kv = Kv::open(&path).unwrap();
+        commit_insert(&mut kv, b"a", b"1");
+        let saved_fd = vassourate_writes(&kv, &path);
+        let mut tx = kv.begin();
+
+        let outcome = tx.insert(b"a", b"2", UpdateMode::InsertOnly).unwrap();
+        let committed = tx.commit();
 
         assert_eq!(outcome, InsertOutcome::Skipped);
-        assert_eq!(db.capture_meta().encode(), meta_before);
-        assert_eq!(read_file_size(&db), size_before);
-        assert_kv_get(&db, "a", "1");
+        assert!(committed.is_ok());
+
+        unvassourate_writes(&kv, saved_fd);
     }
 
     #[test]
-    fn insert_should_keep_state_when_free_list_is_corrupt() {
+    fn commit_should_keep_old_value_on_failure() {
         let path = temp_path();
-        let mut db = Kv::open(&path).unwrap();
-        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
-        db.insert(b"a", b"2", UpdateMode::Upsert).unwrap();
-        let [head_page, head_seq, ..] = db.free.to_disk();
-        drop(db);
-        zero_free_list_item(&path, PageId::new(head_page), head_seq);
-        let mut db = Kv::open(&path).unwrap();
-        let before = db.capture_meta().encode();
+        let mut kv = Kv::open(&path).unwrap();
+        commit_insert(&mut kv, b"a", b"1");
+        let saved_fd = vassourate_writes(&kv, &path);
+        let mut tx = kv.begin();
+        tx.insert(b"a", b"2", UpdateMode::Upsert).unwrap();
 
-        assert!(matches!(
-            db.insert(b"b", b"2", UpdateMode::Upsert),
-            Err(Error::Corrupt)
-        ));
+        assert!(matches!(tx.commit(), Err(Error::Io(_))));
 
-        assert_eq!(db.capture_meta().encode(), before);
+        assert_kv_get(&mut kv, "a", "1");
+
+        unvassourate_writes(&kv, saved_fd);
     }
 
     #[test]
-    fn insert_should_reject_invalid_key() {
+    fn commit_should_restore_free_list_on_failure() {
         let path = temp_path();
-        let mut db = Kv::open(&path).unwrap();
+        let mut kv = Kv::open(&path).unwrap();
+        rewrite_keys(&mut kv, 0);
+        rewrite_keys(&mut kv, 1);
+        let before = kv.free;
+        let saved_fd = vassourate_writes(&kv, &path);
+        let mut tx = kv.begin();
+        tx.insert(b"key00000", b"new", UpdateMode::Upsert).unwrap();
 
-        assert!(matches!(
-            db.insert(b"", b"1", UpdateMode::Upsert),
-            Err(Error::KeyInvalid)
-        ));
+        assert!(matches!(tx.commit(), Err(Error::Io(_))));
+
+        assert_eq!(kv.free, before);
+
+        unvassourate_writes(&kv, saved_fd);
     }
 
     #[test]
-    fn insert_should_persist_value() {
+    fn commit_should_not_persist_failed_value() {
         let path = temp_path();
-        let mut db = Kv::open(&path).unwrap();
-        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
-        db.insert(b"b", b"2", UpdateMode::Upsert).unwrap();
-        drop(db);
+        let mut kv = Kv::open(&path).unwrap();
+        commit_insert(&mut kv, b"a", b"1");
+        let saved_fd = vassourate_writes(&kv, &path);
+        let mut tx = kv.begin();
+        tx.insert(b"b", b"2", UpdateMode::Upsert).unwrap();
+        assert!(matches!(tx.commit(), Err(Error::Io(_))));
+        unvassourate_writes(&kv, saved_fd);
+        commit_insert(&mut kv, b"c", b"3");
+        drop(kv);
 
-        let db = Kv::open(&path).unwrap();
+        let mut kv = Kv::open(&path).unwrap();
 
-        assert_kv_get(&db, "a", "1");
-        assert_kv_get(&db, "b", "2");
+        assert_kv_get(&mut kv, "a", "1");
+        assert_eq!(kv.begin().get(b"b").unwrap(), None);
+        assert_kv_get(&mut kv, "c", "3");
     }
 
     #[test]
-    fn insert_should_persist_many_keys() {
+    fn commit_should_work_after_failure_clears() {
         let path = temp_path();
-        let mut db = Kv::open(&path).unwrap();
+        let mut kv = Kv::open(&path).unwrap();
+        commit_insert(&mut kv, b"a", b"1");
+        let saved_fd = vassourate_writes(&kv, &path);
+        let mut tx = kv.begin();
+        tx.insert(b"a", b"2", UpdateMode::Upsert).unwrap();
+        assert!(matches!(tx.commit(), Err(Error::Io(_))));
+        unvassourate_writes(&kv, saved_fd);
 
-        for i in 0..MANY {
-            db.insert(
-                format!("key{i:05}").as_bytes(),
-                format!("val{i:05}").as_bytes(),
-                UpdateMode::Upsert,
-            )
-            .unwrap();
-        }
+        commit_insert(&mut kv, b"a", b"2");
 
-        drop(db);
-
-        let db = Kv::open(&path).unwrap();
-
-        for i in 0..MANY {
-            assert_kv_get(&db, &format!("key{i:05}"), &format!("val{i:05}"));
-        }
+        assert_kv_get(&mut kv, "a", "2");
     }
 
     #[test]
-    fn insert_should_write_meta_page() {
+    fn commit_should_write_meta_page() {
         let path = temp_path();
-        let mut db = Kv::open(&path).unwrap();
+        let mut kv = Kv::open(&path).unwrap();
         let mut meta = [0; META_SIZE];
 
-        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
+        commit_insert(&mut kv, b"a", b"1");
 
-        db.pager.file().read_exact_at(&mut meta, 0).unwrap();
+        kv.pager.file().read_exact_at(&mut meta, 0).unwrap();
         let fields: Vec<u64> = meta
             .as_chunks()
             .0
@@ -381,134 +434,246 @@ mod tests {
 
         assert_eq!(&meta[..8], b"SandroDB");
         assert_eq!(fields[1], 2);
-        assert_eq!(fields[2], db.tree.root().raw());
-        assert_eq!(fields[3], db.pager.flushed());
+        assert_eq!(fields[2], kv.tree.root().raw());
+        assert_eq!(fields[3], kv.pager.flushed());
 
-        for (i, field) in db.free.to_disk().into_iter().enumerate() {
-            assert_eq!(fields[4 + i], field);
+        for (position, field) in kv.free.to_disk().into_iter().enumerate() {
+            assert_eq!(fields[4 + position], field);
         }
     }
 
     #[test]
-    fn insert_should_keep_old_value_on_failure() {
+    fn commit_should_persist_inserted_values() {
         let path = temp_path();
-        let mut db = Kv::open(&path).unwrap();
-        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
-        let saved_fd = vassourate_writes(&db, &path);
+        let mut kv = Kv::open(&path).unwrap();
+        let mut tx = kv.begin();
+        tx.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
+        tx.insert(b"b", b"2", UpdateMode::Upsert).unwrap();
+        tx.commit().unwrap();
+        drop(kv);
 
-        assert!(matches!(
-            db.insert(b"a", b"2", UpdateMode::Upsert),
-            Err(Error::Io(_))
-        ));
+        let mut kv = Kv::open(&path).unwrap();
 
-        assert_kv_get(&db, "a", "1");
-
-        unvassourate_writes(&db, saved_fd);
+        assert_kv_get(&mut kv, "a", "1");
+        assert_kv_get(&mut kv, "b", "2");
     }
 
     #[test]
-    fn insert_should_not_persist_failed_value() {
+    fn commit_should_persist_many_keys() {
         let path = temp_path();
-        let mut db = Kv::open(&path).unwrap();
-        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
-        let saved_fd = vassourate_writes(&db, &path);
-        assert!(matches!(
-            db.insert(b"b", b"2", UpdateMode::Upsert),
-            Err(Error::Io(_))
-        ));
-        unvassourate_writes(&db, saved_fd);
-        db.insert(b"c", b"3", UpdateMode::Upsert).unwrap();
-        drop(db);
+        let mut kv = Kv::open(&path).unwrap();
+        let mut tx = kv.begin();
 
-        let db = Kv::open(&path).unwrap();
+        for key_number in 0..MANY {
+            tx.insert(
+                format!("key{key_number:05}").as_bytes(),
+                format!("val{key_number:05}").as_bytes(),
+                UpdateMode::Upsert,
+            )
+            .unwrap();
+        }
 
-        assert_kv_get(&db, "a", "1");
-        assert_eq!(db.get(b"b").unwrap(), None);
-        assert_kv_get(&db, "c", "3");
+        tx.commit().unwrap();
+        drop(kv);
+
+        let mut kv = Kv::open(&path).unwrap();
+
+        for key_number in 0..MANY {
+            assert_kv_get(
+                &mut kv,
+                &format!("key{key_number:05}"),
+                &format!("val{key_number:05}"),
+            );
+        }
     }
 
     #[test]
-    fn insert_should_work_after_failure_clears() {
+    fn commit_should_persist_removal() {
         let path = temp_path();
-        let mut db = Kv::open(&path).unwrap();
-        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
-        let saved_fd = vassourate_writes(&db, &path);
-        assert!(matches!(
-            db.insert(b"a", b"2", UpdateMode::Upsert),
-            Err(Error::Io(_))
-        ));
-        unvassourate_writes(&db, saved_fd);
+        let mut kv = Kv::open(&path).unwrap();
+        commit_insert(&mut kv, b"a", b"1");
+        commit_insert(&mut kv, b"b", b"2");
+        let mut tx = kv.begin();
+        tx.remove(b"a").unwrap();
+        tx.commit().unwrap();
+        drop(kv);
 
-        db.insert(b"a", b"2", UpdateMode::Upsert).unwrap();
+        let mut kv = Kv::open(&path).unwrap();
 
-        assert_kv_get(&db, "a", "2");
+        assert_eq!(kv.begin().get(b"a").unwrap(), None);
+        assert_kv_get(&mut kv, "b", "2");
     }
 
     #[test]
-    fn insert_should_restore_free_list_on_failure() {
+    fn commit_should_leave_empty_database_when_all_keys_removed() {
         let path = temp_path();
-        let mut db = Kv::open(&path).unwrap();
-        rewrite_keys(&mut db, 0);
-        rewrite_keys(&mut db, 1);
-        let before = db.free;
-        let saved_fd = vassourate_writes(&db, &path);
+        let mut kv = Kv::open(&path).unwrap();
+        commit_insert(&mut kv, b"a", b"1");
+        let mut tx = kv.begin();
+        tx.remove(b"a").unwrap();
+        tx.commit().unwrap();
+        drop(kv);
 
-        assert!(matches!(
-            db.insert(b"key00000", b"new", UpdateMode::Upsert),
-            Err(Error::Io(_))
-        ));
+        let kv = Kv::open(&path).unwrap();
 
-        assert_eq!(db.free, before);
-
-        unvassourate_writes(&db, saved_fd);
+        assert_tree_empty(&kv.tree, &kv.pager);
     }
 
     #[test]
-    fn insert_should_reuse_pages() {
+    fn commit_should_reuse_pages() {
         let path = temp_path();
-        let mut db = Kv::open(&path).unwrap();
-        rewrite_keys(&mut db, 0);
-        rewrite_keys(&mut db, 1);
-        let size = read_file_size(&db);
+        let mut kv = Kv::open(&path).unwrap();
+        rewrite_keys(&mut kv, 0);
+        rewrite_keys(&mut kv, 1);
+        let size = read_file_size(&kv);
 
         for round in 2..ROUNDS {
-            rewrite_keys(&mut db, round);
+            rewrite_keys(&mut kv, round);
         }
 
-        assert_eq!(read_file_size(&db), size);
+        assert_eq!(read_file_size(&kv), size);
     }
 
     #[test]
-    fn insert_should_persist_reused_pages() {
+    fn commit_should_persist_reused_pages() {
         let path = temp_path();
-        let mut db = Kv::open(&path).unwrap();
+        let mut kv = Kv::open(&path).unwrap();
 
         for round in 0..ROUNDS {
-            rewrite_keys(&mut db, round);
+            rewrite_keys(&mut kv, round);
         }
 
-        drop(db);
+        drop(kv);
 
-        let db = Kv::open(&path).unwrap();
+        let mut kv = Kv::open(&path).unwrap();
 
-        assert_keys_from_round(&db, ROUNDS - 1);
+        assert_keys_from_round(&mut kv, ROUNDS - 1);
     }
 
     #[test]
-    fn insert_should_reuse_pages_after_reopen() {
+    fn commit_should_reuse_pages_after_reopen() {
         let path = temp_path();
-        let mut db = Kv::open(&path).unwrap();
-        rewrite_keys(&mut db, 0);
-        rewrite_keys(&mut db, 1);
-        drop(db);
-        let mut db = Kv::open(&path).unwrap();
-        let size = read_file_size(&db);
+        let mut kv = Kv::open(&path).unwrap();
+        rewrite_keys(&mut kv, 0);
+        rewrite_keys(&mut kv, 1);
+        drop(kv);
+        let mut kv = Kv::open(&path).unwrap();
+        let size = read_file_size(&kv);
 
         for round in 2..ROUNDS {
-            rewrite_keys(&mut db, round);
+            rewrite_keys(&mut kv, round);
         }
 
-        assert_eq!(read_file_size(&db), size);
+        assert_eq!(read_file_size(&kv), size);
+    }
+
+    #[test]
+    fn drop_should_discard_inserts() {
+        let path = temp_path();
+        let mut kv = Kv::open(&path).unwrap();
+        let mut tx = kv.begin();
+        tx.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
+
+        drop(tx);
+
+        assert_eq!(kv.begin().get(b"a").unwrap(), None);
+    }
+
+    #[test]
+    fn get_should_fail_on_corrupt_page() {
+        let path = temp_path();
+        let mut kv = Kv::open(&path).unwrap();
+        commit_insert(&mut kv, b"a", b"1");
+        let root = kv.tree.root();
+        drop(kv);
+        corrupt_page(&path, root);
+
+        let mut kv = Kv::open(&path).unwrap();
+
+        assert!(matches!(kv.begin().get(b"a"), Err(Error::Corrupt)));
+    }
+
+    #[test]
+    fn get_should_fail_after_failed_operation() {
+        let path = temp_path();
+        let mut kv = Kv::open(&path).unwrap();
+        let mut tx = kv.begin();
+        tx.insert(b"", b"1", UpdateMode::Upsert).unwrap_err();
+
+        assert!(matches!(tx.get(b"a"), Err(Error::TransactionAborted)));
+    }
+
+    #[test]
+    fn get_should_return_value_inserted_in_same_transaction() {
+        let path = temp_path();
+        let mut kv = Kv::open(&path).unwrap();
+        let mut tx = kv.begin();
+
+        tx.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
+
+        assert_eq!(tx.get(b"a").unwrap(), Some(&b"1"[..]));
+    }
+
+    #[test]
+    fn seek_should_find_next_key_after_reopen() {
+        let path = temp_path();
+        let mut kv = Kv::open(&path).unwrap();
+        commit_insert(&mut kv, b"a", b"1");
+        commit_insert(&mut kv, b"c", b"3");
+        drop(kv);
+        let mut kv = Kv::open(&path).unwrap();
+        let tx = kv.begin();
+
+        let cursor = tx.seek(b"b", Comparison::GreaterEqual).unwrap();
+
+        assert_eq!(cursor.current(), Some((&b"c"[..], &b"3"[..])));
+    }
+
+    #[test]
+    fn insert_should_reject_invalid_key() {
+        let path = temp_path();
+        let mut kv = Kv::open(&path).unwrap();
+        let mut tx = kv.begin();
+
+        assert!(matches!(
+            tx.insert(b"", b"1", UpdateMode::Upsert),
+            Err(Error::KeyInvalid)
+        ));
+    }
+
+    #[test]
+    fn insert_should_fail_after_failed_operation() {
+        let path = temp_path();
+        let mut kv = Kv::open(&path).unwrap();
+        let mut tx = kv.begin();
+        tx.insert(b"", b"1", UpdateMode::Upsert).unwrap_err();
+
+        assert!(matches!(
+            tx.insert(b"a", b"1", UpdateMode::Upsert),
+            Err(Error::TransactionAborted)
+        ));
+    }
+
+    #[test]
+    fn insert_should_keep_state_when_free_list_is_corrupt() {
+        let path = temp_path();
+        let mut kv = Kv::open(&path).unwrap();
+        commit_insert(&mut kv, b"a", b"1");
+        commit_insert(&mut kv, b"a", b"2");
+        let [head_page, head_seq, ..] = kv.free.to_disk();
+        drop(kv);
+        zero_free_list_item(&path, PageId::new(head_page), head_seq);
+        let mut kv = Kv::open(&path).unwrap();
+        let before = kv.capture_meta().encode();
+        let mut tx = kv.begin();
+
+        assert!(matches!(
+            tx.insert(b"b", b"2", UpdateMode::Upsert),
+            Err(Error::Corrupt)
+        ));
+        drop(tx);
+
+        assert_eq!(kv.capture_meta().encode(), before);
     }
 
     #[test]
@@ -541,57 +706,41 @@ mod tests {
     fn open_should_create_empty_database() {
         let path = temp_path();
 
-        let db = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
 
-        assert_tree_empty(&db.tree, &db.pager);
+        assert_tree_empty(&kv.tree, &kv.pager);
     }
 
     #[test]
     fn remove_should_skip_missing_key() {
         let path = temp_path();
-        let mut db = Kv::open(&path).unwrap();
-        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
+        let mut kv = Kv::open(&path).unwrap();
+        commit_insert(&mut kv, b"a", b"1");
+        let mut tx = kv.begin();
 
-        let outcome = db.remove(b"z").unwrap();
+        let outcome = tx.remove(b"z").unwrap();
 
         assert_eq!(outcome, RemoveOutcome::Skipped);
-        assert_kv_get(&db, "a", "1");
+        assert_eq!(tx.get(b"a").unwrap(), Some(&b"1"[..]));
     }
 
     #[test]
     fn remove_should_reject_invalid_key() {
         let path = temp_path();
-        let mut db = Kv::open(&path).unwrap();
+        let mut kv = Kv::open(&path).unwrap();
+        let mut tx = kv.begin();
 
-        assert!(matches!(db.remove(b""), Err(Error::KeyInvalid)));
+        assert!(matches!(tx.remove(b""), Err(Error::KeyInvalid)));
     }
 
     #[test]
-    fn remove_should_persist_removal() {
+    fn remove_should_fail_after_failed_operation() {
         let path = temp_path();
-        let mut db = Kv::open(&path).unwrap();
-        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
-        db.insert(b"b", b"2", UpdateMode::Upsert).unwrap();
-        db.remove(b"a").unwrap();
-        drop(db);
+        let mut kv = Kv::open(&path).unwrap();
+        let mut tx = kv.begin();
+        tx.remove(b"").unwrap_err();
 
-        let db = Kv::open(&path).unwrap();
-
-        assert_eq!(db.get(b"a").unwrap(), None);
-        assert_kv_get(&db, "b", "2");
-    }
-
-    #[test]
-    fn remove_should_leave_empty_database_when_all_keys_removed() {
-        let path = temp_path();
-        let mut db = Kv::open(&path).unwrap();
-        db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
-        db.remove(b"a").unwrap();
-        drop(db);
-
-        let db = Kv::open(&path).unwrap();
-
-        assert_tree_empty(&db.tree, &db.pager);
+        assert!(matches!(tx.remove(b"a"), Err(Error::TransactionAborted)));
     }
 
     fn write_meta_page(path: &Path, magic: &[u8; 8], root: u64, flushed: u64) {
@@ -626,12 +775,22 @@ mod tests {
             .unwrap();
     }
 
-    fn assert_kv_get(db: &Kv, key: &str, val: &str) {
-        assert_eq!(db.get(key.as_bytes()).unwrap(), Some(val.as_bytes()));
+    fn commit_insert(kv: &mut Kv, key: &[u8], val: &[u8]) {
+        let mut tx = kv.begin();
+
+        tx.insert(key, val, UpdateMode::Upsert).unwrap();
+        tx.commit().unwrap();
     }
 
-    fn vassourate_writes(db: &Kv, path: &Path) -> RawFd {
-        let fd = db.pager.file().as_raw_fd();
+    fn assert_kv_get(kv: &mut Kv, key: &str, val: &str) {
+        assert_eq!(
+            kv.begin().get(key.as_bytes()).unwrap(),
+            Some(val.as_bytes())
+        );
+    }
+
+    fn vassourate_writes(kv: &Kv, path: &Path) -> RawFd {
+        let fd = kv.pager.file().as_raw_fd();
         let read_only = File::open(path).unwrap();
 
         // SAFETY: dup and dup2 only touch descriptors this test owns.
@@ -644,8 +803,8 @@ mod tests {
         }
     }
 
-    fn unvassourate_writes(db: &Kv, saved_fd: RawFd) {
-        let fd = db.pager.file().as_raw_fd();
+    fn unvassourate_writes(kv: &Kv, saved_fd: RawFd) {
+        let fd = kv.pager.file().as_raw_fd();
 
         // SAFETY: saved_fd came from vassourate_writes and is closed only here.
         unsafe {
@@ -654,24 +813,27 @@ mod tests {
         }
     }
 
-    fn rewrite_keys(db: &mut Kv, round: usize) {
-        for i in 0..REWRITE_KEYS {
-            db.insert(
-                format!("key{i:05}").as_bytes(),
-                format!("r{round}-{i:05}").as_bytes(),
-                UpdateMode::Upsert,
-            )
-            .unwrap();
+    fn rewrite_keys(kv: &mut Kv, round: usize) {
+        for key_number in 0..REWRITE_KEYS {
+            commit_insert(
+                kv,
+                format!("key{key_number:05}").as_bytes(),
+                format!("r{round}-{key_number:05}").as_bytes(),
+            );
         }
     }
 
-    fn assert_keys_from_round(db: &Kv, round: usize) {
-        for i in 0..REWRITE_KEYS {
-            assert_kv_get(db, &format!("key{i:05}"), &format!("r{round}-{i:05}"));
+    fn assert_keys_from_round(kv: &mut Kv, round: usize) {
+        for key_number in 0..REWRITE_KEYS {
+            assert_kv_get(
+                kv,
+                &format!("key{key_number:05}"),
+                &format!("r{round}-{key_number:05}"),
+            );
         }
     }
 
-    fn read_file_size(db: &Kv) -> u64 {
-        db.pager.file().metadata().unwrap().len()
+    fn read_file_size(kv: &Kv) -> u64 {
+        kv.pager.file().metadata().unwrap().len()
     }
 }
