@@ -3,9 +3,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum ValueType {
-    Bytes,
-    Int64,
+    Bytes = 0x01,
+    Int64 = 0x02,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,18 +179,15 @@ impl TableDef {
             return Err(Error::Corrupt);
         }
 
-        read_values(encoded, self.primary_key_columns())
+        decode_column_values(encoded, self.primary_key_columns())
     }
 
     pub fn encode_values(&self, values: &[Value]) -> Vec<u8> {
-        let mut encoded = Vec::new();
-
-        write_values(&mut encoded, values);
-        encoded
+        values.iter().flat_map(encode_value).collect()
     }
 
     pub fn decode_values(&self, encoded: &[u8]) -> Result<Vec<Value>> {
-        read_values(encoded, self.value_columns())
+        decode_column_values(encoded, self.value_columns())
     }
 
     fn primary_key_columns(&self) -> &[Column] {
@@ -244,17 +242,11 @@ fn find_duplicate_column<'a>(column_names: impl Iterator<Item = &'a String>) -> 
     None
 }
 
-fn write_values(encoded: &mut Vec<u8>, values: &[Value]) {
-    for value in values {
-        write_value(encoded, value);
-    }
-}
-
-fn read_values(mut encoded: &[u8], columns: &[Column]) -> Result<Vec<Value>> {
+fn decode_column_values(mut encoded: &[u8], columns: &[Column]) -> Result<Vec<Value>> {
     let mut values = Vec::with_capacity(columns.len());
 
     for column in columns {
-        let (value, rest) = read_value(encoded, column.value_type)?;
+        let (value, rest) = decode_value(encoded, column.value_type)?;
 
         values.push(value);
         encoded = rest;
@@ -273,28 +265,38 @@ const ESCAPED_END: [u8; 2] = [BYTES_ESCAPE, 0x01];
 const ESCAPED_ESCAPE: [u8; 2] = [BYTES_ESCAPE, 0x02];
 const INT64_SIGN_BIT: u64 = 1 << 63;
 
-fn write_value(encoded: &mut Vec<u8>, value: &Value) {
+fn encode_value(value: &Value) -> Vec<u8> {
+    let mut encoded_value = vec![value.value_type() as u8];
+
     match value {
         Value::Bytes(bytes) => {
             for &byte in bytes {
                 match byte {
-                    BYTES_END => encoded.extend_from_slice(&ESCAPED_END),
-                    BYTES_ESCAPE => encoded.extend_from_slice(&ESCAPED_ESCAPE),
-                    _ => encoded.push(byte),
+                    BYTES_END => encoded_value.extend_from_slice(&ESCAPED_END),
+                    BYTES_ESCAPE => encoded_value.extend_from_slice(&ESCAPED_ESCAPE),
+                    _ => encoded_value.push(byte),
                 }
             }
 
-            encoded.push(BYTES_END);
+            encoded_value.push(BYTES_END);
         }
         Value::Int64(int64) => {
             let flipped = int64.cast_unsigned() ^ INT64_SIGN_BIT;
 
-            encoded.extend_from_slice(&flipped.to_be_bytes());
+            encoded_value.extend_from_slice(&flipped.to_be_bytes());
         }
     }
+
+    encoded_value
 }
 
-fn read_value(encoded: &[u8], value_type: ValueType) -> Result<(Value, &[u8])> {
+fn decode_value(encoded: &[u8], value_type: ValueType) -> Result<(Value, &[u8])> {
+    let (&tag, encoded) = encoded.split_first().ok_or(Error::Corrupt)?;
+
+    if tag != value_type as u8 {
+        return Err(Error::Corrupt);
+    }
+
     match value_type {
         ValueType::Bytes => {
             let mut bytes = Vec::new();
@@ -392,6 +394,22 @@ mod tests {
     }
 
     #[test]
+    fn decode_values_should_reject_missing_tag() {
+        let table = build_table();
+
+        assert!(matches!(table.decode_values(&[]), Err(Error::Corrupt)));
+    }
+
+    #[test]
+    fn decode_values_should_reject_wrong_tag() {
+        let table = build_table();
+        let mut encoded = table.encode_values(&[build_bytes("x"), build_int64(1)]);
+        encoded[0] = ValueType::Int64 as u8;
+
+        assert!(matches!(table.decode_values(&encoded), Err(Error::Corrupt)));
+    }
+
+    #[test]
     fn decode_values_should_reject_bytes_without_end() {
         let table = build_table();
         let mut encoded = table.encode_values(&[build_bytes("hello"), build_int64(1)]);
@@ -405,7 +423,7 @@ mod tests {
         let table = build_table();
 
         assert!(matches!(
-            table.decode_values(&[BYTES_ESCAPE]),
+            table.decode_values(&[ValueType::Bytes as u8, BYTES_ESCAPE]),
             Err(Error::Corrupt)
         ));
     }
@@ -413,7 +431,7 @@ mod tests {
     #[test]
     fn decode_values_should_reject_unknown_escape() {
         let table = build_table();
-        let mut encoded = vec![BYTES_ESCAPE, 0x03, BYTES_END];
+        let mut encoded = vec![ValueType::Bytes as u8, BYTES_ESCAPE, 0x03, BYTES_END];
         encoded.extend(table.encode_values(&[build_int64(1)]));
 
         assert!(matches!(table.decode_values(&encoded), Err(Error::Corrupt)));
@@ -519,7 +537,10 @@ mod tests {
 
         let key = table.encode_key(&[build_bytes("ab"), build_int64(1)]);
 
-        assert_eq!(key[4..], [b'a', b'b', 0x00, 0x80, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(
+            key[4..],
+            [0x01, b'a', b'b', 0x00, 0x02, 0x80, 0, 0, 0, 0, 0, 0, 1]
+        );
     }
 
     #[test]
@@ -593,12 +614,30 @@ mod tests {
     }
 
     #[test]
+    fn encode_values_should_start_bytes_with_bytes_tag() {
+        let table = build_table();
+
+        let encoded = table.encode_values(&[build_bytes("a")]);
+
+        assert_eq!(encoded[0], ValueType::Bytes as u8);
+    }
+
+    #[test]
+    fn encode_values_should_start_int64_with_int64_tag() {
+        let table = build_table();
+
+        let encoded = table.encode_values(&[build_int64(1)]);
+
+        assert_eq!(encoded[0], ValueType::Int64 as u8);
+    }
+
+    #[test]
     fn encode_values_should_end_bytes_with_zero() {
         let table = build_table();
 
         let encoded = table.encode_values(&[build_bytes("hello")]);
 
-        assert_eq!(encoded, b"hello\x00");
+        assert_eq!(encoded, b"\x01hello\x00");
     }
 
     #[test]
@@ -607,7 +646,7 @@ mod tests {
 
         let encoded = table.encode_values(&[Value::Bytes(vec![0x00])]);
 
-        assert_eq!(encoded, [0x01, 0x01, 0x00]);
+        assert_eq!(encoded, [0x01, 0x01, 0x01, 0x00]);
     }
 
     #[test]
@@ -616,7 +655,7 @@ mod tests {
 
         let encoded = table.encode_values(&[Value::Bytes(vec![0x01])]);
 
-        assert_eq!(encoded, [0x01, 0x02, 0x00]);
+        assert_eq!(encoded, [0x01, 0x01, 0x02, 0x00]);
     }
 
     #[test]
@@ -625,7 +664,10 @@ mod tests {
 
         let encoded = table.encode_values(&[build_int64(-2)]);
 
-        assert_eq!(encoded, [0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe]);
+        assert_eq!(
+            encoded,
+            [0x02, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe]
+        );
     }
 
     #[test]
