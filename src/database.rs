@@ -1,7 +1,7 @@
 use std::ops::Bound;
 use std::path::Path;
 
-use crate::btree::{BTreeCursor, Comparison, UpdateMode};
+use crate::btree::{BTreeCursor, Comparison, InsertOutcome, RemoveOutcome, UpdateMode};
 use crate::error::{Error, Result};
 use crate::kv::Kv;
 use crate::pager::file::FilePager;
@@ -163,7 +163,7 @@ impl Database {
             return Ok(None);
         };
 
-        if !table_def.is_key_in_table(key) {
+        if !table_def.is_key_in_table_or_indexes(key) {
             return Ok(None);
         }
 
@@ -233,8 +233,14 @@ fn reject_reserved_name(name: &str) -> Result<()> {
 
 fn delete_row(kv: &mut Kv, table_def: &TableDef, primary_key: &Record) -> Result<bool> {
     let primary_key_values = table_def.extract_primary_key_values(primary_key)?;
+    let key = table_def.encode_key(&primary_key_values);
 
-    kv.remove(&table_def.encode_key(&primary_key_values))
+    let RemoveOutcome::Removed(old_val) = kv.remove(&key)? else {
+        return Ok(false);
+    };
+
+    remove_index_keys(kv, table_def, &table_def.decode_row_values(&key, &old_val)?)?;
+    Ok(true)
 }
 
 fn encode_bound_key(table_def: &TableDef, bound: Bound<&Record>) -> Result<Bound<Vec<u8>>> {
@@ -252,9 +258,35 @@ fn encode_bound_key(table_def: &TableDef, bound: Bound<&Record>) -> Result<Bound
 }
 
 fn write_row(kv: &mut Kv, table_def: &TableDef, row: Record, mode: UpdateMode) -> Result<bool> {
-    let (key, encoded) = table_def.encode_row(&table_def.extract_row_values(&row)?);
+    let row_values = table_def.extract_row_values(&row)?;
+    let (key, encoded) = table_def.encode_row(&row_values);
 
-    kv.insert(&key, &encoded, mode)
+    match kv.insert(&key, &encoded, mode)? {
+        InsertOutcome::Skipped => return Ok(false),
+        InsertOutcome::Inserted => {}
+        InsertOutcome::Updated(old_val) => {
+            remove_index_keys(kv, table_def, &table_def.decode_row_values(&key, &old_val)?)?;
+        }
+    }
+
+    insert_index_keys(kv, table_def, &row_values)?;
+    Ok(true)
+}
+
+fn insert_index_keys(kv: &mut Kv, table_def: &TableDef, row_values: &[Value]) -> Result<()> {
+    for index_key in table_def.encode_index_keys(row_values) {
+        kv.insert(&index_key, &[], UpdateMode::Upsert)?;
+    }
+
+    Ok(())
+}
+
+fn remove_index_keys(kv: &mut Kv, table_def: &TableDef, row_values: &[Value]) -> Result<()> {
+    for index_key in table_def.encode_index_keys(row_values) {
+        kv.remove(&index_key)?;
+    }
+
+    Ok(())
 }
 
 fn build_meta_table_def() -> TableDef {
@@ -508,6 +540,17 @@ mod tests {
     }
 
     #[test]
+    fn delete_should_remove_index_keys() {
+        let path = temp_path();
+        let mut db = open_database_with_indexed_users(&path);
+        db.insert("users", build_user_row("ana", 30)).unwrap();
+
+        db.delete("users", &build_user_primary_key("ana")).unwrap();
+
+        assert!(collect_age_index_keys(&db).is_empty());
+    }
+
+    #[test]
     fn drop_table_should_reject_reserved_name() {
         let path = temp_path();
         let mut db = Database::open(&path).unwrap();
@@ -549,6 +592,17 @@ mod tests {
         db.drop_table("users").unwrap();
 
         assert_eq!(db.find_first_key(&table_def).unwrap(), None);
+    }
+
+    #[test]
+    fn drop_table_should_remove_index_keys() {
+        let path = temp_path();
+        let mut db = open_database_with_indexed_users(&path);
+        db.insert("users", build_user_row("ana", 30)).unwrap();
+
+        db.drop_table("users").unwrap();
+
+        assert!(collect_age_index_keys(&db).is_empty());
     }
 
     #[test]
@@ -662,6 +716,20 @@ mod tests {
     }
 
     #[test]
+    fn insert_should_keep_index_keys_of_existing_row() {
+        let path = temp_path();
+        let mut db = open_database_with_indexed_users(&path);
+        db.insert("users", build_user_row("ana", 30)).unwrap();
+
+        db.insert("users", build_user_row("ana", 31)).unwrap();
+
+        assert_eq!(
+            collect_age_index_keys(&db),
+            [build_age_index_key("ana", 30)]
+        );
+    }
+
+    #[test]
     fn insert_should_add_new_row() {
         let path = temp_path();
         let mut db = open_database_with_users(&path);
@@ -672,6 +740,19 @@ mod tests {
         assert_eq!(
             db.get("users", &build_user_primary_key("ana")).unwrap(),
             Some(build_user_row("ana", 30))
+        );
+    }
+
+    #[test]
+    fn insert_should_add_index_keys() {
+        let path = temp_path();
+        let mut db = open_database_with_indexed_users(&path);
+
+        db.insert("users", build_user_row("ana", 30)).unwrap();
+
+        assert_eq!(
+            collect_age_index_keys(&db),
+            [build_age_index_key("ana", 30)]
         );
     }
 
@@ -922,6 +1003,16 @@ mod tests {
     }
 
     #[test]
+    fn update_should_skip_index_keys_of_missing_row() {
+        let path = temp_path();
+        let mut db = open_database_with_indexed_users(&path);
+
+        db.update("users", build_user_row("ana", 30)).unwrap();
+
+        assert!(collect_age_index_keys(&db).is_empty());
+    }
+
+    #[test]
     fn update_should_replace_existing_row() {
         let path = temp_path();
         let mut db = open_database_with_users(&path);
@@ -933,6 +1024,20 @@ mod tests {
         assert_eq!(
             db.get("users", &build_user_primary_key("ana")).unwrap(),
             Some(build_user_row("ana", 31))
+        );
+    }
+
+    #[test]
+    fn update_should_replace_index_keys() {
+        let path = temp_path();
+        let mut db = open_database_with_indexed_users(&path);
+        db.insert("users", build_user_row("ana", 30)).unwrap();
+
+        db.update("users", build_user_row("ana", 31)).unwrap();
+
+        assert_eq!(
+            collect_age_index_keys(&db),
+            [build_age_index_key("ana", 31)]
         );
     }
 
@@ -965,10 +1070,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn upsert_should_replace_index_keys() {
+        let path = temp_path();
+        let mut db = open_database_with_indexed_users(&path);
+        db.insert("users", build_user_row("ana", 30)).unwrap();
+
+        db.upsert("users", build_user_row("ana", 31)).unwrap();
+
+        assert_eq!(
+            collect_age_index_keys(&db),
+            [build_age_index_key("ana", 31)]
+        );
+    }
+
     fn open_database_with_users(path: &Path) -> Database {
         let mut db = Database::open(path).unwrap();
 
         db.create_table(build_users_table_def("users")).unwrap();
+        db
+    }
+
+    fn open_database_with_indexed_users(path: &Path) -> Database {
+        let mut db = Database::open(path).unwrap();
+        db.create_table(build_indexed_users_table_def("users"))
+            .unwrap();
         db
     }
 
@@ -1020,6 +1146,30 @@ mod tests {
 
     fn build_indexed_users_table_def(name: &str) -> TableDef {
         build_users_table_def(name).add_index(&["age"]).unwrap()
+    }
+
+    fn build_age_index_key(name: &str, age: i64) -> Vec<u8> {
+        let table_def = build_indexed_users_table_def("users").with_prefix(FIRST_USER_PREFIX);
+        let row_values = [Value::Bytes(name.as_bytes().to_vec()), Value::Int64(age)];
+
+        table_def.encode_index_keys(&row_values).remove(0)
+    }
+
+    fn collect_age_index_keys(db: &Database) -> Vec<Vec<u8>> {
+        let index_prefix = (FIRST_USER_PREFIX + 1).to_be_bytes();
+        let mut cursor = db.kv.seek(&index_prefix, Comparison::GreaterEqual).unwrap();
+        let mut index_keys = Vec::new();
+
+        while let Some((key, _)) = cursor.current() {
+            if !key.starts_with(&index_prefix) {
+                break;
+            }
+
+            index_keys.push(key.to_vec());
+            cursor.move_next().unwrap();
+        }
+
+        index_keys
     }
 
     fn build_user_row(name: &str, age: i64) -> Record {

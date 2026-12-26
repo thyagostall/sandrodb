@@ -3,7 +3,7 @@ use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
-use crate::btree::{BTree, BTreeCursor, Comparison, UpdateMode};
+use crate::btree::{BTree, BTreeCursor, Comparison, InsertOutcome, RemoveOutcome, UpdateMode};
 use crate::error::{Error, Result};
 use crate::free_list::FreeList;
 use crate::pager::file::FilePager;
@@ -66,25 +66,29 @@ impl Kv {
         self.tree.seek(&self.pager, key, comparison)
     }
 
-    pub fn insert(&mut self, key: &[u8], val: &[u8], mode: UpdateMode) -> Result<bool> {
+    pub fn insert(&mut self, key: &[u8], val: &[u8], mode: UpdateMode) -> Result<InsertOutcome> {
         let before = self.capture_meta();
-        let inserted = self.tree.insert(
+        let outcome = self.tree.insert(
             &mut RecyclePager::new(&mut self.pager, &mut self.free),
             key,
             val,
             mode,
         );
 
-        self.commit_or_revert(before, inserted)
+        self.commit_or_revert(before, outcome, |outcome| {
+            *outcome != InsertOutcome::Skipped
+        })
     }
 
-    pub fn remove(&mut self, key: &[u8]) -> Result<bool> {
+    pub fn remove(&mut self, key: &[u8]) -> Result<RemoveOutcome> {
         let before = self.capture_meta();
-        let removed = self
+        let outcome = self
             .tree
             .remove(&mut RecyclePager::new(&mut self.pager, &mut self.free), key);
 
-        self.commit_or_revert(before, removed)
+        self.commit_or_revert(before, outcome, |outcome| {
+            *outcome != RemoveOutcome::Skipped
+        })
     }
 
     fn capture_meta(&self) -> Meta {
@@ -95,17 +99,22 @@ impl Kv {
         }
     }
 
-    fn commit_or_revert(&mut self, before: Meta, update: Result<bool>) -> Result<bool> {
-        let changed = match update {
-            Ok(changed) => changed,
+    fn commit_or_revert<Outcome>(
+        &mut self,
+        before: Meta,
+        update: Result<Outcome>,
+        is_changed: fn(&Outcome) -> bool,
+    ) -> Result<Outcome> {
+        let outcome = match update {
+            Ok(outcome) => outcome,
             Err(error) => {
                 self.revert(before);
                 return Err(error);
             }
         };
 
-        if !changed {
-            return Ok(false);
+        if !is_changed(&outcome) {
+            return Ok(outcome);
         }
 
         if self.failed {
@@ -124,7 +133,7 @@ impl Kv {
         }
 
         self.free.set_max_seq();
-        Ok(true)
+        Ok(outcome)
     }
 
     fn revert(&mut self, before: Meta) {
@@ -278,9 +287,9 @@ mod tests {
         let meta_before = db.capture_meta().encode();
         let size_before = read_file_size(&db);
 
-        let written = db.insert(b"a", b"2", UpdateMode::InsertOnly).unwrap();
+        let outcome = db.insert(b"a", b"2", UpdateMode::InsertOnly).unwrap();
 
-        assert!(!written);
+        assert_eq!(outcome, InsertOutcome::Skipped);
         assert_eq!(db.capture_meta().encode(), meta_before);
         assert_eq!(read_file_size(&db), size_before);
         assert_kv_get(&db, "a", "1");
@@ -538,14 +547,14 @@ mod tests {
     }
 
     #[test]
-    fn remove_should_return_false_for_missing_key() {
+    fn remove_should_skip_missing_key() {
         let path = temp_path();
         let mut db = Kv::open(&path).unwrap();
         db.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
 
-        let removed = db.remove(b"z").unwrap();
+        let outcome = db.remove(b"z").unwrap();
 
-        assert!(!removed);
+        assert_eq!(outcome, RemoveOutcome::Skipped);
         assert_kv_get(&db, "a", "1");
     }
 

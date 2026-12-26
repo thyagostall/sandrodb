@@ -218,6 +218,15 @@ impl TableDef {
         key.starts_with(&self.encode_start_key())
     }
 
+    pub fn is_key_in_table_or_indexes(&self, key: &[u8]) -> bool {
+        let Some(prefix_bytes) = key.first_chunk::<4>() else {
+            return false;
+        };
+
+        (self.prefix..self.prefix + self.count_prefixes())
+            .contains(&u32::from_be_bytes(*prefix_bytes))
+    }
+
     pub fn decode_key(&self, key: &[u8]) -> Result<Vec<Value>> {
         let (prefix_bytes, encoded) = key.split_first_chunk::<4>().ok_or(Error::Corrupt)?;
 
@@ -241,6 +250,13 @@ impl TableDef {
                 key
             })
             .collect()
+    }
+
+    pub fn decode_row_values(&self, key: &[u8], encoded: &[u8]) -> Result<Vec<Value>> {
+        let mut row_values = self.decode_key(key)?;
+
+        row_values.extend(self.decode_values(encoded)?);
+        Ok(row_values)
     }
 
     pub fn encode_values(&self, values: &[Value]) -> Vec<u8> {
@@ -506,6 +522,28 @@ mod tests {
                 .add_bytes("field_bytes", b"x")
                 .add_int64("field_int64", 9)
         );
+    }
+
+    #[test]
+    fn decode_row_values_should_reject_other_prefix() {
+        let table = build_table();
+        let (mut key, encoded) = table.encode_row(&build_row_values());
+        key[0] = 0xff;
+
+        assert!(matches!(
+            table.decode_row_values(&key, &encoded),
+            Err(Error::Corrupt)
+        ));
+    }
+
+    #[test]
+    fn decode_row_values_should_read_values_in_schema_order() {
+        let table = build_table();
+        let (key, encoded) = table.encode_row(&build_row_values());
+
+        let row_values = table.decode_row_values(&key, &encoded).unwrap();
+
+        assert_eq!(row_values, build_row_values());
     }
 
     #[test]
@@ -978,6 +1016,47 @@ mod tests {
         let table = build_table();
 
         assert!(table.is_key_in_table(&table.encode_key(&[build_bytes("a"), build_int64(1)])));
+    }
+
+    #[test]
+    fn is_key_in_table_or_indexes_should_reject_short_key() {
+        let table = build_table().add_index(&["field_bytes"]).unwrap();
+
+        assert!(!table.is_key_in_table_or_indexes(&[0x01, 0x02]));
+    }
+
+    #[test]
+    fn is_key_in_table_or_indexes_should_reject_key_of_next_table() {
+        let table = build_table()
+            .add_index(&["field_bytes"])
+            .unwrap()
+            .with_prefix(100);
+        let next_table = build_table().with_prefix(102);
+
+        assert!(!table.is_key_in_table_or_indexes(
+            &next_table.encode_key(&[build_bytes("a"), build_int64(1)])
+        ));
+    }
+
+    #[test]
+    fn is_key_in_table_or_indexes_should_accept_own_key() {
+        let table = build_table().add_index(&["field_bytes"]).unwrap();
+
+        assert!(
+            table
+                .is_key_in_table_or_indexes(&table.encode_key(&[build_bytes("a"), build_int64(1)]))
+        );
+    }
+
+    #[test]
+    fn is_key_in_table_or_indexes_should_accept_index_key() {
+        let table = build_table()
+            .add_index(&["field_bytes"])
+            .unwrap()
+            .with_prefix(100);
+        let index_keys = table.encode_index_keys(&build_row_values());
+
+        assert!(table.is_key_in_table_or_indexes(&index_keys[0]));
     }
 
     #[test]

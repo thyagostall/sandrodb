@@ -19,6 +19,29 @@ pub enum UpdateMode {
     InsertOnly,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InsertOutcome {
+    Inserted,
+    Updated(Vec<u8>),
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoveOutcome {
+    Removed(Vec<u8>),
+    Skipped,
+}
+
+struct NodeAfterInsert {
+    node: Node<Vec<u8>>,
+    old_val: Option<Vec<u8>>,
+}
+
+struct NodeAfterRemove {
+    node: Node<Vec<u8>>,
+    old_val: Vec<u8>,
+}
+
 impl BTree {
     pub fn open(root: PageId) -> BTree {
         BTree { root }
@@ -63,7 +86,7 @@ impl BTree {
         key: &[u8],
         val: &[u8],
         mode: UpdateMode,
-    ) -> Result<bool> {
+    ) -> Result<InsertOutcome> {
         if !key_is_valid(key) {
             return Err(Error::KeyInvalid);
         }
@@ -72,26 +95,29 @@ impl BTree {
             return Err(Error::ValInvalid);
         }
 
-        let Some(new) = insert_into(pager, self.root, key, val, mode, 0)? else {
-            return Ok(false);
+        let Some(inserted) = insert_into(pager, self.root, key, val, mode, 0)? else {
+            return Ok(InsertOutcome::Skipped);
         };
 
-        self.store_new_root(pager, &new)?;
-        Ok(true)
+        self.store_new_root(pager, &inserted.node)?;
+        Ok(match inserted.old_val {
+            Some(old_val) => InsertOutcome::Updated(old_val),
+            None => InsertOutcome::Inserted,
+        })
     }
 
-    pub fn remove(&mut self, pager: &mut impl Pager, key: &[u8]) -> Result<bool> {
+    pub fn remove(&mut self, pager: &mut impl Pager, key: &[u8]) -> Result<RemoveOutcome> {
         if !key_is_valid(key) {
             return Err(Error::KeyInvalid);
         }
 
-        let Some(new) = remove_from(pager, self.root, key, 0)? else {
-            return Ok(false);
+        let Some(removed) = remove_from(pager, self.root, key, 0)? else {
+            return Ok(RemoveOutcome::Skipped);
         };
 
-        self.store_new_root(pager, &new)?;
+        self.store_new_root(pager, &removed.node)?;
         self.shrink_root(pager)?;
-        Ok(true)
+        Ok(RemoveOutcome::Removed(removed.old_val))
     }
 
     fn store_new_root(&mut self, pager: &mut impl Pager, new: &Node<Vec<u8>>) -> Result<()> {
@@ -147,14 +173,20 @@ fn insert_into(
     val: &[u8],
     mode: UpdateMode,
     depth: usize,
-) -> Result<Option<Node<Vec<u8>>>> {
+) -> Result<Option<NodeAfterInsert>> {
     let node = read(pager, node_id)?;
 
     if node.node_type() == NodeType::Leaf {
         return Ok(match (node.find_position(key), mode) {
             (Ok(_), UpdateMode::InsertOnly) | (Err(_), UpdateMode::UpdateOnly) => None,
-            (Ok(index), _) => Some(Node::leaf_update(&node, index, key, val)),
-            (Err(index), _) => Some(Node::leaf_insert(&node, index, key, val)),
+            (Ok(index), _) => Some(NodeAfterInsert {
+                node: Node::leaf_update(&node, index, key, val),
+                old_val: Some(node.val(index).to_vec()),
+            }),
+            (Err(index), _) => Some(NodeAfterInsert {
+                node: Node::leaf_insert(&node, index, key, val),
+                old_val: None,
+            }),
         });
     }
 
@@ -165,17 +197,21 @@ fn insert_into(
     let child_index = find_less_equal(&node, key)?;
     let child_id = node.child(child_index);
 
-    let Some(child) = insert_into(pager, child_id, key, val, mode, depth + 1)? else {
+    let Some(inserted) = insert_into(pager, child_id, key, val, mode, depth + 1)? else {
         return Ok(None);
     };
-    let stored = store_split(pager, child_id, &child)?;
-
-    Ok(Some(Node::replace_children(
+    let stored = store_split(pager, child_id, &inserted.node)?;
+    let node = Node::replace_children(
         &read(pager, node_id)?,
         child_index,
         1,
         &build_child_refs(&stored),
-    )))
+    );
+
+    Ok(Some(NodeAfterInsert {
+        node,
+        old_val: inserted.old_val,
+    }))
 }
 
 fn store_split(
@@ -208,14 +244,14 @@ fn remove_from(
     node_id: PageId,
     key: &[u8],
     depth: usize,
-) -> Result<Option<Node<Vec<u8>>>> {
+) -> Result<Option<NodeAfterRemove>> {
     let node = read(pager, node_id)?;
 
     if node.node_type() == NodeType::Leaf {
-        return Ok(node
-            .find_position(key)
-            .ok()
-            .map(|index| Node::leaf_remove(&node, index)));
+        return Ok(node.find_position(key).ok().map(|index| NodeAfterRemove {
+            node: Node::leaf_remove(&node, index),
+            old_val: node.val(index).to_vec(),
+        }));
     }
 
     if depth == MAX_HEIGHT {
@@ -226,12 +262,16 @@ fn remove_from(
     let child_id = node.child(child_index);
     let only_child = node.key_count() == 1;
 
-    let Some(child) = remove_from(pager, child_id, key, depth + 1)? else {
+    let Some(removed) = remove_from(pager, child_id, key, depth + 1)? else {
         return Ok(None);
     };
+    let child = removed.node;
+    let old_val = removed.old_val;
 
     if let Some((left_index, merged)) = merge_with_sibling(pager, node_id, child_index, &child)? {
-        return Ok(Some(store_merged(pager, node_id, left_index, &merged)?));
+        let node = store_merged(pager, node_id, left_index, &merged)?;
+
+        return Ok(Some(NodeAfterRemove { node, old_val }));
     }
 
     if child.key_count() == 0 {
@@ -240,17 +280,21 @@ fn remove_from(
         }
 
         pager.free(child_id)?;
-        return Ok(Some(Node::internal(&[])));
+        return Ok(Some(NodeAfterRemove {
+            node: Node::internal(&[]),
+            old_val,
+        }));
     }
 
     let stored = store_split(pager, child_id, &child)?;
-
-    Ok(Some(Node::replace_children(
+    let node = Node::replace_children(
         &read(pager, node_id)?,
         child_index,
         1,
         &build_child_refs(&stored),
-    )))
+    );
+
+    Ok(Some(NodeAfterRemove { node, old_val }))
 }
 
 fn merge_with_sibling(
@@ -461,11 +505,11 @@ mod tests {
             .unwrap();
         let root = tree.root();
 
-        let written = tree
+        let outcome = tree
             .insert(&mut memory, b"a", b"2", UpdateMode::InsertOnly)
             .unwrap();
 
-        assert!(!written);
+        assert_eq!(outcome, InsertOutcome::Skipped);
         assert_eq!(tree.root(), root);
         assert_tree_matches(&tree, &memory, &[Entry::new(b"a", b"1")]);
     }
@@ -476,11 +520,11 @@ mod tests {
         let mut tree = BTree::create(&mut memory).unwrap();
         let root = tree.root();
 
-        let written = tree
+        let outcome = tree
             .insert(&mut memory, b"a", b"1", UpdateMode::UpdateOnly)
             .unwrap();
 
-        assert!(!written);
+        assert_eq!(outcome, InsertOutcome::Skipped);
         assert_eq!(tree.root(), root);
         assert_tree_empty(&tree, &memory);
     }
@@ -492,11 +536,11 @@ mod tests {
         let numbered_entries = insert_numbered_entries(&mut tree, &mut memory);
         let root = tree.root();
 
-        let written = tree
+        let outcome = tree
             .insert(&mut memory, b"key00500x", b"1", UpdateMode::UpdateOnly)
             .unwrap();
 
-        assert!(!written);
+        assert_eq!(outcome, InsertOutcome::Skipped);
         assert_eq!(tree.root(), root);
         assert_tree_matches(&tree, &memory, &numbered_entries);
     }
@@ -506,11 +550,11 @@ mod tests {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
 
-        let written = tree
+        let outcome = tree
             .insert(&mut memory, b"a", b"1", UpdateMode::InsertOnly)
             .unwrap();
 
-        assert!(written);
+        assert_eq!(outcome, InsertOutcome::Inserted);
         assert_get(&tree, &memory, "a", "1");
     }
 
@@ -521,12 +565,28 @@ mod tests {
         tree.insert(&mut memory, b"a", b"1", UpdateMode::Upsert)
             .unwrap();
 
-        let written = tree
+        let outcome = tree
             .insert(&mut memory, b"a", b"2", UpdateMode::UpdateOnly)
             .unwrap();
 
-        assert!(written);
+        assert_eq!(outcome, InsertOutcome::Updated(b"1".to_vec()));
         assert_get(&tree, &memory, "a", "2");
+    }
+
+    #[test]
+    fn insert_should_return_old_value_in_deep_tree() {
+        let mut memory = MemoryPager::new();
+        let mut tree = BTree::create(&mut memory).unwrap();
+
+        let numbered_entries = insert_numbered_entries(&mut tree, &mut memory);
+        assert!(measure_tree_height(&tree, &memory) >= 2);
+        let entry = &numbered_entries[500];
+
+        let outcome = tree
+            .insert(&mut memory, &entry.key, b"updated", UpdateMode::Upsert)
+            .unwrap();
+
+        assert_eq!(outcome, InsertOutcome::Updated(entry.val.clone()));
     }
 
     #[test]
@@ -762,52 +822,69 @@ mod tests {
     }
 
     #[test]
-    fn remove_should_return_false_for_missing_key() {
+    fn remove_should_skip_missing_key() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
         tree.insert(&mut memory, b"a", b"1", UpdateMode::Upsert)
             .unwrap();
 
-        assert!(!tree.remove(&mut memory, b"z").unwrap());
+        let outcome = tree.remove(&mut memory, b"z").unwrap();
 
+        assert_eq!(outcome, RemoveOutcome::Skipped);
         assert_tree_matches(&tree, &memory, &[Entry::new(b"a", b"1")]);
     }
 
     #[test]
-    fn remove_should_return_false_for_key_between_keys_in_deep_tree() {
+    fn remove_should_skip_key_between_keys_in_deep_tree() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
         let numbered_entries = insert_numbered_entries(&mut tree, &mut memory);
         assert!(measure_tree_height(&tree, &memory) >= 2);
 
-        assert!(!tree.remove(&mut memory, b"key00500x").unwrap());
+        let outcome = tree.remove(&mut memory, b"key00500x").unwrap();
 
+        assert_eq!(outcome, RemoveOutcome::Skipped);
         assert_tree_matches(&tree, &memory, &numbered_entries);
     }
 
     #[test]
-    fn remove_should_return_false_for_key_after_all_in_deep_tree() {
+    fn remove_should_skip_key_after_all_in_deep_tree() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
         let numbered_entries = insert_numbered_entries(&mut tree, &mut memory);
         assert!(measure_tree_height(&tree, &memory) >= 2);
 
-        assert!(!tree.remove(&mut memory, b"zzz").unwrap());
+        let outcome = tree.remove(&mut memory, b"zzz").unwrap();
 
+        assert_eq!(outcome, RemoveOutcome::Skipped);
         assert_tree_matches(&tree, &memory, &numbered_entries);
     }
 
     #[test]
-    fn remove_should_return_true_for_existing_key() {
+    fn remove_should_return_old_value_of_existing_key() {
         let mut memory = MemoryPager::new();
         let mut tree = BTree::create(&mut memory).unwrap();
         tree.insert(&mut memory, b"a", b"1", UpdateMode::Upsert)
             .unwrap();
 
-        let removed = tree.remove(&mut memory, b"a").unwrap();
+        let outcome = tree.remove(&mut memory, b"a").unwrap();
 
-        assert!(removed);
+        assert_eq!(outcome, RemoveOutcome::Removed(b"1".to_vec()));
         assert_tree_empty(&tree, &memory);
+    }
+
+    #[test]
+    fn remove_should_return_old_value_in_deep_tree() {
+        let mut memory = MemoryPager::new();
+        let mut tree = BTree::create(&mut memory).unwrap();
+
+        let numbered_entries = insert_numbered_entries(&mut tree, &mut memory);
+        assert!(measure_tree_height(&tree, &memory) >= 2);
+        let entry = &numbered_entries[500];
+
+        let outcome = tree.remove(&mut memory, &entry.key).unwrap();
+
+        assert_eq!(outcome, RemoveOutcome::Removed(entry.val.clone()));
     }
 
     #[test]
