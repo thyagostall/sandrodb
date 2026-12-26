@@ -219,7 +219,13 @@ fn store_split(
     old_id: PageId,
     node: &Node<Vec<u8>>,
 ) -> Result<Vec<(PageId, Node<Vec<u8>>)>> {
-    let pieces = node.split();
+    let mut pieces = node.split();
+
+    if pieces.len() == 1 {
+        let piece = pieces.remove(0);
+
+        return Ok(vec![(pager.replace(old_id, piece.page())?, piece)]);
+    }
 
     pager.free(old_id)?;
 

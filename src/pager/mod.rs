@@ -41,4 +41,9 @@ pub trait Pager {
     fn store(&mut self, page: &Page) -> Result<PageId>;
     fn get_mut(&mut self, id: PageId) -> Result<&mut Page>;
     fn free(&mut self, id: PageId) -> Result<()>;
+
+    fn replace(&mut self, old_id: PageId, page: &Page) -> Result<PageId> {
+        self.free(old_id)?;
+        self.store(page)
+    }
 }

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -18,6 +19,7 @@ pub struct Kv {
     pager: FilePager,
     free: FreeList,
     tree: BTree,
+    allocated: HashSet<PageId>,
     failed: bool,
 }
 
@@ -53,10 +55,16 @@ impl Kv {
 
         let mut pager = FilePager::open(file, meta_on_disk.map_or(1, |meta| meta.flushed))?;
 
+        let mut allocated = HashSet::new();
+
         let (free, tree) = match meta_on_disk {
             None => {
                 let mut free = FreeList::create(&mut pager)?;
-                let tree = BTree::create(&mut RecyclePager::new(&mut pager, &mut free))?;
+                let tree = BTree::create(&mut RecyclePager::new(
+                    &mut pager,
+                    &mut free,
+                    &mut allocated,
+                ))?;
 
                 (free, tree)
             }
@@ -67,6 +75,7 @@ impl Kv {
             pager,
             free,
             tree,
+            allocated,
             failed: false,
         };
 
@@ -111,14 +120,17 @@ impl Kv {
     fn write_pages_and_meta(&mut self) -> io::Result<()> {
         self.pager.write()?;
         self.pager.file().sync_all()?;
+        write_meta(self.pager.file(), self.capture_meta())?;
 
-        write_meta(self.pager.file(), self.capture_meta())
+        self.allocated.clear();
+        Ok(())
     }
 
     fn revert(&mut self, before: Meta) {
         self.pager.discard(before.flushed);
         self.tree = BTree::open(before.root);
         self.free = before.free;
+        self.allocated.clear();
     }
 }
 
@@ -137,7 +149,11 @@ impl KvTransaction<'_> {
         self.reject_aborted()?;
 
         let outcome = self.kv.tree.insert(
-            &mut RecyclePager::new(&mut self.kv.pager, &mut self.kv.free),
+            &mut RecyclePager::new(
+                &mut self.kv.pager,
+                &mut self.kv.free,
+                &mut self.kv.allocated,
+            ),
             key,
             val,
             mode,
@@ -154,7 +170,11 @@ impl KvTransaction<'_> {
         self.reject_aborted()?;
 
         let outcome = self.kv.tree.remove(
-            &mut RecyclePager::new(&mut self.kv.pager, &mut self.kv.free),
+            &mut RecyclePager::new(
+                &mut self.kv.pager,
+                &mut self.kv.free,
+                &mut self.kv.allocated,
+            ),
             key,
         );
 
@@ -440,6 +460,27 @@ mod tests {
         for (position, field) in kv.free.to_disk().into_iter().enumerate() {
             assert_eq!(fields[4 + position], field);
         }
+    }
+
+    #[test]
+    fn commit_should_copy_each_page_once_per_transaction() {
+        let path = temp_path();
+        let mut kv = Kv::open(&path).unwrap();
+        let flushed_before = kv.pager.flushed();
+        let mut tx = kv.begin();
+
+        for key_number in 0..100 {
+            tx.insert(
+                format!("key{key_number:03}").as_bytes(),
+                b"1",
+                UpdateMode::Upsert,
+            )
+            .unwrap();
+        }
+
+        tx.commit().unwrap();
+
+        assert_eq!(kv.pager.flushed() - flushed_before, 1);
     }
 
     #[test]
