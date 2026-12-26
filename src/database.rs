@@ -50,7 +50,7 @@ impl Database {
         let table_def = table_def.with_prefix(prefix);
         let counter_row = Record::new()
             .add_bytes("key", NEXT_PREFIX_KEY)
-            .add_bytes("val", &(prefix + 1).to_le_bytes());
+            .add_bytes("val", &(prefix + table_def.count_prefixes()).to_le_bytes());
         let schema_row = Record::new()
             .add_bytes("name", table_def.name().as_bytes())
             .add_bytes(
@@ -400,6 +400,36 @@ mod tests {
     }
 
     #[test]
+    fn create_table_should_give_indexes_prefixes_after_table() {
+        let path = temp_path();
+        let mut db = Database::open(&path).unwrap();
+
+        db.create_table(build_indexed_users_table_def("users"))
+            .unwrap();
+
+        let table_def = db.load_table_def("users").unwrap();
+        let index_keys =
+            table_def.encode_index_keys(&[Value::Bytes(b"ana".to_vec()), Value::Int64(30)]);
+
+        assert_eq!(index_keys[0][..4], (FIRST_USER_PREFIX + 1).to_be_bytes());
+    }
+
+    #[test]
+    fn create_table_should_start_next_table_after_index_prefixes() {
+        let path = temp_path();
+        let mut db = Database::open(&path).unwrap();
+
+        db.create_table(build_indexed_users_table_def("users"))
+            .unwrap();
+        db.create_table(build_users_table_def("admins")).unwrap();
+
+        assert_eq!(
+            db.load_table_def("admins").unwrap().prefix(),
+            FIRST_USER_PREFIX + 2
+        );
+    }
+
+    #[test]
     fn create_table_should_keep_rows_of_tables_apart() {
         let path = temp_path();
         let mut db = Database::open(&path).unwrap();
@@ -411,6 +441,21 @@ mod tests {
         assert_eq!(
             db.get("admins", &build_user_primary_key("ana")).unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn create_table_should_keep_indexes_after_reopen() {
+        let path = temp_path();
+        let mut db = Database::open(&path).unwrap();
+        db.create_table(build_indexed_users_table_def("users"))
+            .unwrap();
+        drop(db);
+        let db = Database::open(&path).unwrap();
+
+        assert_eq!(
+            db.load_table_def("users").unwrap(),
+            build_indexed_users_table_def("users").with_prefix(FIRST_USER_PREFIX)
         );
     }
 
@@ -971,6 +1016,10 @@ mod tests {
         ];
 
         TableDef::new(name, columns, 1).unwrap()
+    }
+
+    fn build_indexed_users_table_def(name: &str) -> TableDef {
+        build_users_table_def(name).add_index(&["age"]).unwrap()
     }
 
     fn build_user_row(name: &str, age: i64) -> Record {

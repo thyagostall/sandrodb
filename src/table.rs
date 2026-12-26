@@ -33,6 +33,13 @@ pub struct TableDef {
     columns: Vec<Column>,
     primary_key_column_count: usize,
     prefix: u32,
+    indexes: Vec<IndexDef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct IndexDef {
+    column_names: Vec<String>,
+    prefix: u32,
 }
 
 impl Value {
@@ -103,7 +110,37 @@ impl TableDef {
             columns,
             primary_key_column_count,
             prefix: 0,
+            indexes: Vec::new(),
         })
+    }
+
+    pub fn add_index(mut self, column_names: &[&str]) -> Result<TableDef> {
+        if column_names.is_empty() {
+            return Err(Error::InvalidSchema(
+                "index must cover at least one column".to_string(),
+            ));
+        }
+
+        let column_names: Vec<String> = column_names.iter().map(|name| name.to_string()).collect();
+
+        if let Some(unknown) = column_names
+            .iter()
+            .find(|name| self.find_column_position(name).is_none())
+        {
+            return Err(Error::InvalidSchema(format!("unknown column {unknown}")));
+        }
+
+        if let Some(duplicate) = find_duplicate_column(column_names.iter()) {
+            return Err(Error::InvalidSchema(format!(
+                "duplicate column {duplicate} in index"
+            )));
+        }
+
+        self.indexes.push(IndexDef {
+            column_names,
+            prefix: 0,
+        });
+        Ok(self)
     }
 
     pub fn name(&self) -> &str {
@@ -116,7 +153,16 @@ impl TableDef {
 
     pub(crate) fn with_prefix(mut self, prefix: u32) -> TableDef {
         self.prefix = prefix;
+
+        for (index, index_prefix) in self.indexes.iter_mut().zip(prefix + 1..) {
+            index.prefix = index_prefix;
+        }
+
         self
+    }
+
+    pub(crate) fn count_prefixes(&self) -> u32 {
+        1 + self.indexes.len() as u32
     }
 
     pub fn extract_primary_key_values(&self, record: &Record) -> Result<Vec<Value>> {
@@ -182,6 +228,21 @@ impl TableDef {
         decode_column_values(encoded, self.primary_key_columns())
     }
 
+    pub fn encode_index_keys(&self, row_values: &[Value]) -> Vec<Vec<u8>> {
+        self.indexes
+            .iter()
+            .map(|index| {
+                let mut key = index.prefix.to_be_bytes().to_vec();
+
+                for position in self.build_index_key_positions(index) {
+                    key.extend(encode_value(&row_values[position]));
+                }
+
+                key
+            })
+            .collect()
+    }
+
     pub fn encode_values(&self, values: &[Value]) -> Vec<u8> {
         values.iter().flat_map(encode_value).collect()
     }
@@ -196,6 +257,23 @@ impl TableDef {
 
     fn value_columns(&self) -> &[Column] {
         &self.columns[self.primary_key_column_count..]
+    }
+
+    fn find_column_position(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|column| column.name == name)
+    }
+
+    fn build_index_key_positions(&self, index: &IndexDef) -> Vec<usize> {
+        let indexed_positions = index.column_names.iter().map(|name| {
+            self.find_column_position(name)
+                .expect("index columns exist in the table")
+        });
+        let remaining_primary_key_positions = (0..self.primary_key_column_count)
+            .filter(|&position| !index.column_names.contains(&self.columns[position].name));
+
+        indexed_positions
+            .chain(remaining_primary_key_positions)
+            .collect()
     }
 }
 
@@ -339,6 +417,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn add_index_should_reject_empty_index() {
+        let added = build_table().add_index(&[]);
+
+        assert!(matches!(added, Err(Error::InvalidSchema(_))));
+    }
+
+    #[test]
+    fn add_index_should_reject_unknown_column() {
+        let added = build_table().add_index(&["unknown_field"]);
+
+        assert!(matches!(added, Err(Error::InvalidSchema(_))));
+    }
+
+    #[test]
+    fn add_index_should_reject_duplicate_column() {
+        let added = build_table().add_index(&["field_bytes", "field_bytes"]);
+
+        assert!(matches!(added, Err(Error::InvalidSchema(_))));
+    }
+
+    #[test]
+    fn count_prefixes_should_count_table_alone() {
+        assert_eq!(build_table().count_prefixes(), 1);
+    }
+
+    #[test]
+    fn count_prefixes_should_count_table_and_indexes() {
+        let table = build_table()
+            .add_index(&["field_bytes"])
+            .unwrap()
+            .add_index(&["field_int64"])
+            .unwrap();
+
+        assert_eq!(table.count_prefixes(), 3);
+    }
+
+    #[test]
     fn decode_key_should_reject_other_prefix() {
         let table = build_table();
         let mut key = table.encode_key(&[build_bytes("a"), build_int64(1)]);
@@ -386,10 +501,10 @@ mod tests {
         assert_eq!(
             record,
             Record::new()
-                .add_bytes("k1", b"a")
-                .add_int64("k2", 1)
-                .add_bytes("v1", b"x")
-                .add_int64("v2", 9)
+                .add_bytes("pk_bytes", b"a")
+                .add_int64("pk_int64", 1)
+                .add_bytes("field_bytes", b"x")
+                .add_int64("field_int64", 9)
         );
     }
 
@@ -520,6 +635,67 @@ mod tests {
         let smallest_next_key = next_table.encode_key(&[build_bytes(""), build_int64(i64::MIN)]);
 
         assert!(table.encode_end_key() <= smallest_next_key);
+    }
+
+    #[test]
+    fn encode_index_keys_should_return_nothing_without_indexes() {
+        let table = build_table();
+
+        assert!(table.encode_index_keys(&build_row_values()).is_empty());
+    }
+
+    #[test]
+    fn encode_index_keys_should_start_with_index_prefix() {
+        let table = build_table()
+            .add_index(&["field_bytes"])
+            .unwrap()
+            .with_prefix(100);
+
+        let keys = table.encode_index_keys(&build_row_values());
+
+        assert_eq!(keys[0][..4], 101u32.to_be_bytes());
+    }
+
+    #[test]
+    fn encode_index_keys_should_append_primary_key_after_indexed_columns() {
+        let table = build_table().add_index(&["field_bytes"]).unwrap();
+
+        let keys = table.encode_index_keys(&build_row_values());
+
+        assert_eq!(
+            keys[0][4..],
+            table.encode_values(&[build_bytes("x"), build_bytes("a"), build_int64(1)])
+        );
+    }
+
+    #[test]
+    fn encode_index_keys_should_skip_primary_key_columns_in_index() {
+        let table = build_table()
+            .add_index(&["field_int64", "pk_int64"])
+            .unwrap();
+
+        let keys = table.encode_index_keys(&build_row_values());
+
+        assert_eq!(
+            keys[0][4..],
+            table.encode_values(&[build_int64(9), build_int64(1), build_bytes("a")])
+        );
+    }
+
+    #[test]
+    fn encode_index_keys_should_return_one_key_per_index() {
+        let table = build_table()
+            .add_index(&["field_bytes"])
+            .unwrap()
+            .add_index(&["field_int64"])
+            .unwrap()
+            .with_prefix(100);
+
+        let keys = table.encode_index_keys(&build_row_values());
+
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0][..4], 101u32.to_be_bytes());
+        assert_eq!(keys[1][..4], 102u32.to_be_bytes());
     }
 
     #[test]
@@ -673,57 +849,61 @@ mod tests {
     #[test]
     fn extract_primary_key_values_should_reject_missing_column() {
         let table = build_table();
-        let record = Record::new().add_bytes("k1", b"a");
+        let record = Record::new().add_bytes("pk_bytes", b"a");
 
         assert!(
-            matches!(table.extract_primary_key_values(&record), Err(Error::MissingColumn(column)) if column == "k2")
+            matches!(table.extract_primary_key_values(&record), Err(Error::MissingColumn(column)) if column == "pk_int64")
         );
     }
 
     #[test]
     fn extract_primary_key_values_should_reject_extra_column() {
         let table = build_table();
-        let record = build_primary_key_record().add_bytes("v1", b"x");
+        let record = build_primary_key_record().add_bytes("field_bytes", b"x");
 
         assert!(
-            matches!(table.extract_primary_key_values(&record), Err(Error::ExtraColumn(column)) if column == "v1")
+            matches!(table.extract_primary_key_values(&record), Err(Error::ExtraColumn(column)) if column == "field_bytes")
         );
     }
 
     #[test]
     fn extract_primary_key_values_should_reject_unknown_column() {
         let table = build_table();
-        let record = build_primary_key_record().add_bytes("nope", b"x");
+        let record = build_primary_key_record().add_bytes("unknown_field", b"x");
 
         assert!(
-            matches!(table.extract_primary_key_values(&record), Err(Error::ExtraColumn(column)) if column == "nope")
+            matches!(table.extract_primary_key_values(&record), Err(Error::ExtraColumn(column)) if column == "unknown_field")
         );
     }
 
     #[test]
     fn extract_primary_key_values_should_reject_duplicate_column() {
         let table = build_table();
-        let record = build_primary_key_record().add_bytes("k1", b"b");
+        let record = build_primary_key_record().add_bytes("pk_bytes", b"b");
 
         assert!(
-            matches!(table.extract_primary_key_values(&record), Err(Error::DuplicateColumn(column)) if column == "k1")
+            matches!(table.extract_primary_key_values(&record), Err(Error::DuplicateColumn(column)) if column == "pk_bytes")
         );
     }
 
     #[test]
     fn extract_primary_key_values_should_reject_wrong_type() {
         let table = build_table();
-        let record = Record::new().add_int64("k1", 1).add_int64("k2", 1);
+        let record = Record::new()
+            .add_int64("pk_bytes", 1)
+            .add_int64("pk_int64", 1);
 
         assert!(
-            matches!(table.extract_primary_key_values(&record), Err(Error::WrongType(column)) if column == "k1")
+            matches!(table.extract_primary_key_values(&record), Err(Error::WrongType(column)) if column == "pk_bytes")
         );
     }
 
     #[test]
     fn extract_primary_key_values_should_reorder_into_schema_order() {
         let table = build_table();
-        let record = Record::new().add_int64("k2", 1).add_bytes("k1", b"a");
+        let record = Record::new()
+            .add_int64("pk_int64", 1)
+            .add_bytes("pk_bytes", b"a");
 
         let values = table.extract_primary_key_values(&record).unwrap();
 
@@ -733,10 +913,10 @@ mod tests {
     #[test]
     fn extract_row_values_should_reject_missing_column() {
         let table = build_table();
-        let record = build_primary_key_record().add_bytes("v1", b"x");
+        let record = build_primary_key_record().add_bytes("field_bytes", b"x");
 
         assert!(
-            matches!(table.extract_row_values(&record), Err(Error::MissingColumn(column)) if column == "v2")
+            matches!(table.extract_row_values(&record), Err(Error::MissingColumn(column)) if column == "field_int64")
         );
     }
 
@@ -744,10 +924,10 @@ mod tests {
     fn extract_row_values_should_reorder_into_schema_order() {
         let table = build_table();
         let record = Record::new()
-            .add_int64("v2", 9)
-            .add_bytes("v1", b"x")
-            .add_int64("k2", 1)
-            .add_bytes("k1", b"a");
+            .add_int64("field_int64", 9)
+            .add_bytes("field_bytes", b"x")
+            .add_int64("pk_int64", 1)
+            .add_bytes("pk_bytes", b"a");
 
         let values = table.extract_row_values(&record).unwrap();
 
@@ -764,23 +944,23 @@ mod tests {
 
     #[test]
     fn get_should_return_none_for_missing_column() {
-        let record = Record::new().add_bytes("k1", b"a");
+        let record = Record::new().add_bytes("pk_bytes", b"a");
 
-        assert_eq!(record.get("v1"), None);
+        assert_eq!(record.get("field_bytes"), None);
     }
 
     #[test]
     fn get_should_return_added_bytes() {
-        let record = Record::new().add_bytes("k1", b"a");
+        let record = Record::new().add_bytes("pk_bytes", b"a");
 
-        assert_eq!(record.get("k1"), Some(&build_bytes("a")));
+        assert_eq!(record.get("pk_bytes"), Some(&build_bytes("a")));
     }
 
     #[test]
     fn get_should_return_added_int64() {
-        let record = Record::new().add_int64("k2", 3);
+        let record = Record::new().add_int64("pk_int64", 3);
 
-        assert_eq!(record.get("k2"), Some(&build_int64(3)));
+        assert_eq!(record.get("pk_int64"), Some(&build_int64(3)));
     }
 
     #[test]
@@ -802,7 +982,7 @@ mod tests {
 
     #[test]
     fn new_should_reject_empty_primary_key() {
-        let columns = vec![Column::new("k1", ValueType::Bytes)];
+        let columns = vec![Column::new("pk_bytes", ValueType::Bytes)];
 
         assert!(matches!(
             TableDef::new("t1", columns, 0),
@@ -812,7 +992,7 @@ mod tests {
 
     #[test]
     fn new_should_reject_primary_key_longer_than_columns() {
-        let columns = vec![Column::new("k1", ValueType::Bytes)];
+        let columns = vec![Column::new("pk_bytes", ValueType::Bytes)];
 
         assert!(matches!(
             TableDef::new("t1", columns, 2),
@@ -823,8 +1003,8 @@ mod tests {
     #[test]
     fn new_should_reject_duplicate_column() {
         let columns = vec![
-            Column::new("k1", ValueType::Bytes),
-            Column::new("k1", ValueType::Int64),
+            Column::new("pk_bytes", ValueType::Bytes),
+            Column::new("pk_bytes", ValueType::Int64),
         ];
 
         assert!(matches!(
@@ -842,18 +1022,29 @@ mod tests {
 
     fn build_table() -> TableDef {
         let columns = vec![
-            Column::new("k1", ValueType::Bytes),
-            Column::new("k2", ValueType::Int64),
-            Column::new("v1", ValueType::Bytes),
-            Column::new("v2", ValueType::Int64),
+            Column::new("pk_bytes", ValueType::Bytes),
+            Column::new("pk_int64", ValueType::Int64),
+            Column::new("field_bytes", ValueType::Bytes),
+            Column::new("field_int64", ValueType::Int64),
         ];
         let table = TableDef::new("t1", columns, 2).unwrap();
 
         table.with_prefix(0x01020304)
     }
 
+    fn build_row_values() -> Vec<Value> {
+        vec![
+            build_bytes("a"),
+            build_int64(1),
+            build_bytes("x"),
+            build_int64(9),
+        ]
+    }
+
     fn build_primary_key_record() -> Record {
-        Record::new().add_bytes("k1", b"a").add_int64("k2", 1)
+        Record::new()
+            .add_bytes("pk_bytes", b"a")
+            .add_int64("pk_int64", 1)
     }
 
     fn build_bytes(text: &str) -> Value {
