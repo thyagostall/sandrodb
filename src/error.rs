@@ -14,6 +14,7 @@ pub enum Error {
     WrongType(String),
     TableNotFound(String),
     TableExists(String),
+    IndexNotFound(String),
     Io(io::Error),
 }
 
@@ -33,6 +34,7 @@ impl fmt::Display for Error {
             Error::WrongType(column) => write!(f, "wrong type for column {column}"),
             Error::TableNotFound(table) => write!(f, "table {table} does not exist"),
             Error::TableExists(table) => write!(f, "table {table} already exists"),
+            Error::IndexNotFound(columns) => write!(f, "no index covers columns {columns}"),
             Error::Io(error) => write!(f, "I/O error: {error}"),
         }
     }

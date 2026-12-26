@@ -36,6 +36,18 @@ pub struct TableDef {
     indexes: Vec<IndexDef>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexId {
+    PrimaryKey,
+    Secondary(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Infinity {
+    Negative,
+    Positive,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct IndexDef {
     column_names: Vec<String>,
@@ -62,6 +74,10 @@ impl Record {
 
     pub fn add_int64(self, column: &str, int64: i64) -> Record {
         self.add(column, Value::Int64(int64))
+    }
+
+    pub fn column_names(&self) -> &[String] {
+        &self.columns
     }
 
     pub fn get(&self, column: &str) -> Option<&Value> {
@@ -202,20 +218,107 @@ impl TableDef {
     }
 
     pub fn encode_start_key(&self) -> Vec<u8> {
-        self.prefix.to_be_bytes().to_vec()
+        self.encode_index_start_key(IndexId::PrimaryKey)
     }
 
     pub fn encode_end_key(&self) -> Vec<u8> {
+        self.encode_index_end_key(IndexId::PrimaryKey)
+    }
+
+    pub fn is_key_in_table(&self, key: &[u8]) -> bool {
+        self.is_key_in_index(IndexId::PrimaryKey, key)
+    }
+
+    pub fn find_index(&self, bound_records: &[&Record]) -> Option<IndexId> {
+        if bound_records
+            .iter()
+            .any(|record| record.column_names().is_empty())
+        {
+            return None;
+        }
+
+        let secondary_indexes = (0..self.indexes.len()).map(IndexId::Secondary);
+
+        std::iter::once(IndexId::PrimaryKey)
+            .chain(secondary_indexes)
+            .find(|&index| {
+                let index_column_names = self.build_index_column_names(index);
+
+                bound_records
+                    .iter()
+                    .all(|record| is_leading_column_set(&index_column_names, record))
+            })
+    }
+
+    pub fn encode_index_start_key(&self, index: IndexId) -> Vec<u8> {
+        self.index_prefix(index).to_be_bytes().to_vec()
+    }
+
+    pub fn encode_index_end_key(&self, index: IndexId) -> Vec<u8> {
         let next_prefix = self
-            .prefix
+            .index_prefix(index)
             .checked_add(1)
             .expect("table prefixes stay below u32::MAX");
 
         next_prefix.to_be_bytes().to_vec()
     }
 
-    pub fn is_key_in_table(&self, key: &[u8]) -> bool {
-        key.starts_with(&self.encode_start_key())
+    pub fn is_key_in_index(&self, index: IndexId, key: &[u8]) -> bool {
+        key.starts_with(&self.encode_index_start_key(index))
+    }
+
+    pub fn encode_index_bound(
+        &self,
+        index: IndexId,
+        record: &Record,
+        infinity: Infinity,
+    ) -> Result<Vec<u8>> {
+        let index_column_names = self.build_index_column_names(index);
+        let leading_column_count = record.column_names().len().min(index_column_names.len());
+        let leading_columns: Vec<Column> = index_column_names[..leading_column_count]
+            .iter()
+            .map(|name| self.columns[self.load_column_position(name)].clone())
+            .collect();
+
+        let mut key = self.encode_index_start_key(index);
+
+        key.extend(self.encode_values(&order_values(record, &leading_columns)?));
+
+        if infinity == Infinity::Positive {
+            key.push(POSITIVE_INFINITY);
+        }
+
+        Ok(key)
+    }
+
+    pub fn decode_index_key(&self, index: IndexId, key: &[u8]) -> Result<Vec<Value>> {
+        let (prefix_bytes, encoded) = key.split_first_chunk::<4>().ok_or(Error::Corrupt)?;
+
+        if u32::from_be_bytes(*prefix_bytes) != self.index_prefix(index) {
+            return Err(Error::Corrupt);
+        }
+
+        let IndexId::Secondary(position) = index else {
+            return decode_column_values(encoded, self.primary_key_columns());
+        };
+
+        let index_key_positions = self.build_index_key_positions(&self.indexes[position]);
+        let index_key_columns: Vec<Column> = index_key_positions
+            .iter()
+            .map(|&column_position| self.columns[column_position].clone())
+            .collect();
+        let index_key_values = decode_column_values(encoded, &index_key_columns)?;
+
+        Ok((0..self.primary_key_column_count)
+            .map(|primary_key_position| {
+                let value_position = index_key_positions
+                    .iter()
+                    .position(|&column_position| column_position == primary_key_position)
+                    .expect("index keys end with the primary key");
+
+                index_key_values[value_position].clone()
+            })
+            .collect())
     }
 
     pub fn is_key_in_table_or_indexes(&self, key: &[u8]) -> bool {
@@ -228,13 +331,7 @@ impl TableDef {
     }
 
     pub fn decode_key(&self, key: &[u8]) -> Result<Vec<Value>> {
-        let (prefix_bytes, encoded) = key.split_first_chunk::<4>().ok_or(Error::Corrupt)?;
-
-        if u32::from_be_bytes(*prefix_bytes) != self.prefix {
-            return Err(Error::Corrupt);
-        }
-
-        decode_column_values(encoded, self.primary_key_columns())
+        self.decode_index_key(IndexId::PrimaryKey, key)
     }
 
     pub fn encode_index_keys(&self, row_values: &[Value]) -> Vec<Vec<u8>> {
@@ -275,15 +372,42 @@ impl TableDef {
         &self.columns[self.primary_key_column_count..]
     }
 
+    fn index_prefix(&self, index: IndexId) -> u32 {
+        match index {
+            IndexId::PrimaryKey => self.prefix,
+            IndexId::Secondary(position) => self.indexes[position].prefix,
+        }
+    }
+
+    fn build_index_column_names(&self, index: IndexId) -> Vec<&str> {
+        match index {
+            IndexId::PrimaryKey => self
+                .primary_key_columns()
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect(),
+            IndexId::Secondary(position) => self.indexes[position]
+                .column_names
+                .iter()
+                .map(String::as_str)
+                .collect(),
+        }
+    }
+
+    fn load_column_position(&self, name: &str) -> usize {
+        self.find_column_position(name)
+            .expect("index columns exist in the table")
+    }
+
     fn find_column_position(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|column| column.name == name)
     }
 
     fn build_index_key_positions(&self, index: &IndexDef) -> Vec<usize> {
-        let indexed_positions = index.column_names.iter().map(|name| {
-            self.find_column_position(name)
-                .expect("index columns exist in the table")
-        });
+        let indexed_positions = index
+            .column_names
+            .iter()
+            .map(|name| self.load_column_position(name));
         let remaining_primary_key_positions = (0..self.primary_key_column_count)
             .filter(|&position| !index.column_names.contains(&self.columns[position].name));
 
@@ -322,6 +446,19 @@ fn order_values(record: &Record, columns: &[Column]) -> Result<Vec<Value>> {
         .collect()
 }
 
+fn is_leading_column_set(index_column_names: &[&str], record: &Record) -> bool {
+    let record_column_names = record.column_names();
+
+    record_column_names.len() <= index_column_names.len()
+        && index_column_names[..record_column_names.len()]
+            .iter()
+            .all(|name| {
+                record_column_names
+                    .iter()
+                    .any(|record_column_name| record_column_name == name)
+            })
+}
+
 fn find_duplicate_column<'a>(column_names: impl Iterator<Item = &'a String>) -> Option<&'a String> {
     let mut seen = Vec::new();
 
@@ -358,6 +495,7 @@ const BYTES_ESCAPE: u8 = 0x01;
 const ESCAPED_END: [u8; 2] = [BYTES_ESCAPE, 0x01];
 const ESCAPED_ESCAPE: [u8; 2] = [BYTES_ESCAPE, 0x02];
 const INT64_SIGN_BIT: u64 = 1 << 63;
+const POSITIVE_INFINITY: u8 = 0xff;
 
 fn encode_value(value: &Value) -> Vec<u8> {
     let mut encoded_value = vec![value.value_type() as u8];
@@ -467,6 +605,45 @@ mod tests {
             .unwrap();
 
         assert_eq!(table.count_prefixes(), 3);
+    }
+
+    #[test]
+    fn decode_index_key_should_reject_other_prefix() {
+        let table = build_indexed_table();
+        let mut index_key = table.encode_index_keys(&build_row_values()).remove(0);
+        index_key[3] += 1;
+
+        assert!(matches!(
+            table.decode_index_key(IndexId::Secondary(0), &index_key),
+            Err(Error::Corrupt)
+        ));
+    }
+
+    #[test]
+    fn decode_index_key_should_read_primary_key_of_secondary_index() {
+        let table = build_indexed_table();
+        let index_key = table.encode_index_keys(&build_row_values()).remove(0);
+
+        let primary_key_values = table
+            .decode_index_key(IndexId::Secondary(0), &index_key)
+            .unwrap();
+
+        assert_eq!(primary_key_values, [build_bytes("a"), build_int64(1)]);
+    }
+
+    #[test]
+    fn decode_index_key_should_reorder_primary_key_columns_in_index() {
+        let table = build_table()
+            .add_index(&["field_int64", "pk_int64"])
+            .unwrap()
+            .with_prefix(100);
+        let index_key = table.encode_index_keys(&build_row_values()).remove(0);
+
+        let primary_key_values = table
+            .decode_index_key(IndexId::Secondary(0), &index_key)
+            .unwrap();
+
+        assert_eq!(primary_key_values, [build_bytes("a"), build_int64(1)]);
     }
 
     #[test]
@@ -673,6 +850,79 @@ mod tests {
         let smallest_next_key = next_table.encode_key(&[build_bytes(""), build_int64(i64::MIN)]);
 
         assert!(table.encode_end_key() <= smallest_next_key);
+    }
+
+    #[test]
+    fn encode_index_bound_should_reject_wrong_type() {
+        let table = build_indexed_table();
+        let record = Record::new().add_int64("field_bytes", 1);
+
+        assert!(matches!(
+            table.encode_index_bound(IndexId::Secondary(0), &record, Infinity::Negative),
+            Err(Error::WrongType(column)) if column == "field_bytes"
+        ));
+    }
+
+    #[test]
+    fn encode_index_bound_should_add_nothing_for_negative_infinity() {
+        let table = build_indexed_table();
+        let record = Record::new().add_bytes("field_bytes", b"x");
+
+        let key = table
+            .encode_index_bound(IndexId::Secondary(0), &record, Infinity::Negative)
+            .unwrap();
+
+        assert_eq!(key, [0, 0, 0, 101, 0x01, b'x', 0x00]);
+    }
+
+    #[test]
+    fn encode_index_bound_should_append_ff_for_positive_infinity() {
+        let table = build_indexed_table();
+        let record = Record::new().add_bytes("field_bytes", b"x");
+
+        let key = table
+            .encode_index_bound(IndexId::Secondary(0), &record, Infinity::Positive)
+            .unwrap();
+
+        assert_eq!(key, [0, 0, 0, 101, 0x01, b'x', 0x00, 0xff]);
+    }
+
+    #[test]
+    fn encode_index_bound_should_sort_negative_infinity_before_index_keys() {
+        let table = build_indexed_table();
+        let record = Record::new().add_bytes("field_bytes", b"x");
+        let index_key = table.encode_index_keys(&build_row_values()).remove(0);
+
+        let bound = table
+            .encode_index_bound(IndexId::Secondary(0), &record, Infinity::Negative)
+            .unwrap();
+
+        assert!(bound < index_key);
+    }
+
+    #[test]
+    fn encode_index_bound_should_sort_positive_infinity_after_index_keys() {
+        let table = build_indexed_table();
+        let record = Record::new().add_bytes("field_bytes", b"x");
+        let index_key = table.encode_index_keys(&build_row_values()).remove(0);
+
+        let bound = table
+            .encode_index_bound(IndexId::Secondary(0), &record, Infinity::Positive)
+            .unwrap();
+
+        assert!(bound > index_key);
+    }
+
+    #[test]
+    fn encode_index_bound_should_encode_partial_primary_key() {
+        let table = build_table();
+        let record = Record::new().add_bytes("pk_bytes", b"a");
+
+        let key = table
+            .encode_index_bound(IndexId::PrimaryKey, &record, Infinity::Negative)
+            .unwrap();
+
+        assert_eq!(key[4..], table.encode_values(&[build_bytes("a")]));
     }
 
     #[test]
@@ -981,6 +1231,75 @@ mod tests {
     }
 
     #[test]
+    fn find_index_should_reject_empty_bound() {
+        let table = build_indexed_table();
+
+        assert_eq!(table.find_index(&[&Record::new()]), None);
+    }
+
+    #[test]
+    fn find_index_should_reject_column_after_leading_column() {
+        let table = build_indexed_table();
+        let record = Record::new().add_int64("pk_int64", 1);
+
+        assert_eq!(table.find_index(&[&record]), None);
+    }
+
+    #[test]
+    fn find_index_should_reject_bounds_on_different_indexes() {
+        let table = build_indexed_table();
+        let primary_key_bound = Record::new().add_bytes("pk_bytes", b"a");
+        let field_bound = Record::new().add_bytes("field_bytes", b"x");
+
+        assert_eq!(table.find_index(&[&primary_key_bound, &field_bound]), None);
+    }
+
+    #[test]
+    fn find_index_should_choose_primary_key_without_bounds() {
+        let table = build_indexed_table();
+
+        assert_eq!(table.find_index(&[]), Some(IndexId::PrimaryKey));
+    }
+
+    #[test]
+    fn find_index_should_choose_primary_key_for_full_primary_key() {
+        let table = build_indexed_table();
+
+        assert_eq!(
+            table.find_index(&[&build_primary_key_record()]),
+            Some(IndexId::PrimaryKey)
+        );
+    }
+
+    #[test]
+    fn find_index_should_choose_primary_key_for_leading_column() {
+        let table = build_indexed_table();
+        let record = Record::new().add_bytes("pk_bytes", b"a");
+
+        assert_eq!(table.find_index(&[&record]), Some(IndexId::PrimaryKey));
+    }
+
+    #[test]
+    fn find_index_should_choose_secondary_index_for_its_columns() {
+        let table = build_indexed_table();
+        let record = Record::new().add_bytes("field_bytes", b"x");
+
+        assert_eq!(table.find_index(&[&record]), Some(IndexId::Secondary(0)));
+    }
+
+    #[test]
+    fn find_index_should_ignore_column_order_in_bound() {
+        let table = build_table()
+            .add_index(&["field_bytes", "field_int64"])
+            .unwrap();
+        let record = Record::new()
+            .add_int64("field_int64", 9)
+            .add_bytes("field_bytes", b"x");
+
+        assert_eq!(table.find_index(&[&record]), Some(IndexId::Secondary(0)));
+    }
+
+    #[test]
     fn get_should_return_none_for_missing_column() {
         let record = Record::new().add_bytes("pk_bytes", b"a");
 
@@ -999,6 +1318,22 @@ mod tests {
         let record = Record::new().add_int64("pk_int64", 3);
 
         assert_eq!(record.get("pk_int64"), Some(&build_int64(3)));
+    }
+
+    #[test]
+    fn is_key_in_index_should_reject_row_key() {
+        let table = build_indexed_table();
+        let (row_key, _) = table.encode_row(&build_row_values());
+
+        assert!(!table.is_key_in_index(IndexId::Secondary(0), &row_key));
+    }
+
+    #[test]
+    fn is_key_in_index_should_accept_index_key() {
+        let table = build_indexed_table();
+        let index_key = table.encode_index_keys(&build_row_values()).remove(0);
+
+        assert!(table.is_key_in_index(IndexId::Secondary(0), &index_key));
     }
 
     #[test]
@@ -1109,6 +1444,13 @@ mod tests {
         let table = TableDef::new("t1", columns, 2).unwrap();
 
         table.with_prefix(0x01020304)
+    }
+
+    fn build_indexed_table() -> TableDef {
+        build_table()
+            .add_index(&["field_bytes"])
+            .unwrap()
+            .with_prefix(100)
     }
 
     fn build_row_values() -> Vec<Value> {

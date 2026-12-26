@@ -5,7 +5,7 @@ use crate::btree::{BTreeCursor, Comparison, InsertOutcome, RemoveOutcome, Update
 use crate::error::{Error, Result};
 use crate::kv::Kv;
 use crate::pager::file::FilePager;
-use crate::table::{Column, Record, TableDef, Value, ValueType};
+use crate::table::{Column, IndexId, Infinity, Record, TableDef, Value, ValueType};
 
 const META_PREFIX: u32 = 1;
 const SCHEMA_PREFIX: u32 = 2;
@@ -24,8 +24,10 @@ pub enum Direction {
 }
 
 pub struct Scanner<'a> {
+    kv: &'a Kv,
     cursor: BTreeCursor<'a, FilePager>,
     table_def: TableDef,
+    index: IndexId,
     direction: Direction,
     stop_key: Bound<Vec<u8>>,
     has_started: bool,
@@ -100,15 +102,37 @@ impl Database {
         direction: Direction,
     ) -> Result<Scanner<'_>> {
         let table_def = self.load_table_def(table)?;
-        let low_key = encode_bound_key(&table_def, low)?;
-        let high_key = encode_bound_key(&table_def, high)?;
+
+        let bound_records: Vec<&Record> = [low, high]
+            .into_iter()
+            .filter_map(find_bound_record)
+            .collect();
+        let index = table_def
+            .find_index(&bound_records)
+            .ok_or_else(|| Error::IndexNotFound(describe_bound_columns(&bound_records)))?;
+
+        let low_key = encode_bound_key(
+            &table_def,
+            index,
+            low,
+            Infinity::Negative,
+            Infinity::Positive,
+        )?;
+
+        let high_key = encode_bound_key(
+            &table_def,
+            index,
+            high,
+            Infinity::Positive,
+            Infinity::Negative,
+        )?;
 
         let (start_key, comparison, stop_key) = match direction {
             Direction::Ascending => match low_key {
                 Bound::Included(key) => (key, Comparison::GreaterEqual, high_key),
                 Bound::Excluded(key) => (key, Comparison::Greater, high_key),
                 Bound::Unbounded => (
-                    table_def.encode_start_key(),
+                    table_def.encode_index_start_key(index),
                     Comparison::GreaterEqual,
                     high_key,
                 ),
@@ -116,13 +140,19 @@ impl Database {
             Direction::Descending => match high_key {
                 Bound::Included(key) => (key, Comparison::LessEqual, low_key),
                 Bound::Excluded(key) => (key, Comparison::Less, low_key),
-                Bound::Unbounded => (table_def.encode_end_key(), Comparison::Less, low_key),
+                Bound::Unbounded => (
+                    table_def.encode_index_end_key(index),
+                    Comparison::Less,
+                    low_key,
+                ),
             },
         };
 
         Ok(Scanner {
+            kv: &self.kv,
             cursor: self.kv.seek(&start_key, comparison)?,
             table_def,
+            index,
             direction,
             stop_key,
             has_started: false,
@@ -243,16 +273,35 @@ fn delete_row(kv: &mut Kv, table_def: &TableDef, primary_key: &Record) -> Result
     Ok(true)
 }
 
-fn encode_bound_key(table_def: &TableDef, bound: Bound<&Record>) -> Result<Bound<Vec<u8>>> {
-    let encode_primary_key = |primary_key| {
-        table_def
-            .extract_primary_key_values(primary_key)
-            .map(|primary_key_values| table_def.encode_key(&primary_key_values))
-    };
+fn find_bound_record(bound: Bound<&Record>) -> Option<&Record> {
+    match bound {
+        Bound::Included(record) | Bound::Excluded(record) => Some(record),
+        Bound::Unbounded => None,
+    }
+}
 
+fn describe_bound_columns(bound_records: &[&Record]) -> String {
+    bound_records
+        .iter()
+        .map(|record| record.column_names().join(", "))
+        .collect::<Vec<String>>()
+        .join(" / ")
+}
+
+fn encode_bound_key(
+    table_def: &TableDef,
+    index: IndexId,
+    bound: Bound<&Record>,
+    included_infinity: Infinity,
+    excluded_infinity: Infinity,
+) -> Result<Bound<Vec<u8>>> {
     Ok(match bound {
-        Bound::Included(primary_key) => Bound::Included(encode_primary_key(primary_key)?),
-        Bound::Excluded(primary_key) => Bound::Excluded(encode_primary_key(primary_key)?),
+        Bound::Included(record) => {
+            Bound::Included(table_def.encode_index_bound(index, record, included_infinity)?)
+        }
+        Bound::Excluded(record) => {
+            Bound::Excluded(table_def.encode_index_bound(index, record, excluded_infinity)?)
+        }
         Bound::Unbounded => Bound::Unbounded,
     })
 }
@@ -315,7 +364,7 @@ fn build_internal_table_def(
 
 impl Scanner<'_> {
     fn is_in_range(&self, key: &[u8]) -> bool {
-        if !self.table_def.is_key_in_table(key) {
+        if !self.table_def.is_key_in_index(self.index, key) {
             return false;
         }
 
@@ -350,10 +399,20 @@ impl Scanner<'_> {
             return Ok(None);
         }
 
-        let primary_key_values = self.table_def.decode_key(key)?;
+        let primary_key_values = self.table_def.decode_index_key(self.index, key)?;
+
+        if self.index == IndexId::PrimaryKey {
+            return self
+                .table_def
+                .decode_row(primary_key_values, encoded)
+                .map(Some);
+        }
+
+        let row_key = self.table_def.encode_key(&primary_key_values);
+        let row_val = self.kv.get(&row_key)?.ok_or(Error::Corrupt)?;
 
         self.table_def
-            .decode_row(primary_key_values, encoded)
+            .decode_row(primary_key_values, row_val)
             .map(Some)
     }
 }
@@ -782,7 +841,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_should_reject_bound_without_primary_key() {
+    fn scan_should_reject_empty_bound() {
         let path = temp_path();
         let db = open_database_with_users(&path);
 
@@ -793,7 +852,62 @@ mod tests {
             Direction::Ascending,
         );
 
-        assert!(matches!(scanned, Err(Error::MissingColumn(column)) if column == "name"));
+        assert!(matches!(scanned, Err(Error::IndexNotFound(_))));
+    }
+
+    #[test]
+    fn scan_should_reject_bound_without_index() {
+        let path = temp_path();
+        let db = open_database_with_users(&path);
+        let bound = Record::new().add_int64("age", 30);
+
+        let scanned = db.scan("users", Included(&bound), Unbounded, Direction::Ascending);
+
+        assert!(matches!(scanned, Err(Error::IndexNotFound(_))));
+    }
+
+    #[test]
+    fn scan_should_reject_bounds_on_different_indexes() {
+        let path = temp_path();
+        let db = open_database_with_five_indexed_users(&path);
+        let low = build_user_primary_key("a");
+        let high = Record::new().add_int64("age", 30);
+
+        let scanned = db.scan(
+            "users",
+            Included(&low),
+            Included(&high),
+            Direction::Ascending,
+        );
+
+        assert!(matches!(scanned, Err(Error::IndexNotFound(_))));
+    }
+
+    #[test]
+    fn scan_should_reject_wrong_type_in_index_bound() {
+        let path = temp_path();
+        let db = open_database_with_five_indexed_users(&path);
+        let bound = Record::new().add_bytes("age", b"30");
+
+        let scanned = db.scan("users", Included(&bound), Unbounded, Direction::Ascending);
+
+        assert!(matches!(scanned, Err(Error::WrongType(column)) if column == "age"));
+    }
+
+    #[test]
+    fn scan_should_fail_for_index_key_without_row() {
+        let path = temp_path();
+        let mut db = open_database_with_five_indexed_users(&path);
+        let table_def = db.load_table_def("users").unwrap();
+        let row_key = table_def.encode_key(&[Value::Bytes(b"b".to_vec())]);
+        db.kv.remove(&row_key).unwrap();
+        let bound = Record::new().add_int64("age", 10);
+
+        let mut scanner = db
+            .scan("users", Included(&bound), Unbounded, Direction::Ascending)
+            .unwrap();
+
+        assert!(matches!(scanner.next(), Some(Err(Error::Corrupt))));
     }
 
     #[test]
@@ -989,6 +1103,113 @@ mod tests {
     }
 
     #[test]
+    fn scan_should_return_full_rows_through_index() {
+        let path = temp_path();
+        let db = open_database_with_five_indexed_users(&path);
+        let bound = Record::new().add_int64("age", 10);
+
+        let rows: Vec<Record> = db
+            .scan(
+                "users",
+                Included(&bound),
+                Included(&bound),
+                Direction::Ascending,
+            )
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+
+        assert_eq!(rows, [build_user_row("b", 10)]);
+    }
+
+    #[test]
+    fn scan_should_order_rows_by_index_ascending() {
+        assert_eq!(
+            scan_five_indexed_users(Included(0), Unbounded, Direction::Ascending),
+            ["b", "a", "d", "c", "e"]
+        );
+    }
+
+    #[test]
+    fn scan_should_order_rows_by_index_descending() {
+        assert_eq!(
+            scan_five_indexed_users(Included(0), Unbounded, Direction::Descending),
+            ["e", "c", "d", "a", "b"]
+        );
+    }
+
+    #[test]
+    fn scan_should_include_low_index_bound_ascending() {
+        assert_eq!(
+            scan_five_indexed_users(Included(20), Unbounded, Direction::Ascending),
+            ["a", "d", "c", "e"]
+        );
+    }
+
+    #[test]
+    fn scan_should_exclude_low_index_bound_ascending() {
+        assert_eq!(
+            scan_five_indexed_users(Excluded(20), Unbounded, Direction::Ascending),
+            ["c", "e"]
+        );
+    }
+
+    #[test]
+    fn scan_should_include_high_index_bound_ascending() {
+        assert_eq!(
+            scan_five_indexed_users(Unbounded, Included(20), Direction::Ascending),
+            ["b", "a", "d"]
+        );
+    }
+
+    #[test]
+    fn scan_should_exclude_high_index_bound_ascending() {
+        assert_eq!(
+            scan_five_indexed_users(Unbounded, Excluded(20), Direction::Ascending),
+            ["b"]
+        );
+    }
+
+    #[test]
+    fn scan_should_include_low_index_bound_descending() {
+        assert_eq!(
+            scan_five_indexed_users(Included(20), Unbounded, Direction::Descending),
+            ["e", "c", "d", "a"]
+        );
+    }
+
+    #[test]
+    fn scan_should_exclude_low_index_bound_descending() {
+        assert_eq!(
+            scan_five_indexed_users(Excluded(20), Unbounded, Direction::Descending),
+            ["e", "c"]
+        );
+    }
+
+    #[test]
+    fn scan_should_include_high_index_bound_descending() {
+        assert_eq!(
+            scan_five_indexed_users(Unbounded, Included(20), Direction::Descending),
+            ["d", "a", "b"]
+        );
+    }
+
+    #[test]
+    fn scan_should_exclude_high_index_bound_descending() {
+        assert_eq!(
+            scan_five_indexed_users(Unbounded, Excluded(20), Direction::Descending),
+            ["b"]
+        );
+    }
+
+    #[test]
+    fn scan_should_return_rows_with_equal_index_values() {
+        assert_eq!(
+            scan_five_indexed_users(Included(30), Included(30), Direction::Ascending),
+            ["c", "e"]
+        );
+    }
+    #[test]
     fn update_should_skip_missing_row() {
         let path = temp_path();
         let mut db = open_database_with_users(&path);
@@ -1098,6 +1319,16 @@ mod tests {
         db
     }
 
+    fn open_database_with_five_indexed_users(path: &Path) -> Database {
+        let mut db = open_database_with_indexed_users(path);
+
+        for (name, age) in [("c", 30), ("a", 20), ("e", 30), ("b", 10), ("d", 20)] {
+            db.insert("users", build_user_row(name, age)).unwrap();
+        }
+
+        db
+    }
+
     fn open_database_with_five_users(path: &Path) -> Database {
         let mut db = open_database_with_users(path);
 
@@ -1121,6 +1352,23 @@ mod tests {
                 high_primary_key.as_ref(),
                 direction,
             )
+            .unwrap();
+
+        collect_user_names(scanner)
+    }
+
+    fn scan_five_indexed_users(
+        low: Bound<i64>,
+        high: Bound<i64>,
+        direction: Direction,
+    ) -> Vec<String> {
+        let path = temp_path();
+        let db = open_database_with_five_indexed_users(&path);
+        let low_bound = low.map(|age| Record::new().add_int64("age", age));
+        let high_bound = high.map(|age| Record::new().add_int64("age", age));
+
+        let scanner = db
+            .scan("users", low_bound.as_ref(), high_bound.as_ref(), direction)
             .unwrap();
 
         collect_user_names(scanner)
