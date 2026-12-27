@@ -1,10 +1,9 @@
 use std::ops::Bound;
 use std::path::Path;
 
-use crate::btree::{BTreeCursor, Comparison, InsertOutcome, RemoveOutcome, UpdateMode};
+use crate::btree::{Comparison, InsertOutcome, RemoveOutcome, UpdateMode};
 use crate::error::{Error, Result};
-use crate::kv::{Kv, KvTransaction};
-use crate::pager::file::FilePager;
+use crate::kv::{CombinedCursor, Kv, KvTransaction};
 use crate::table::{Column, IndexId, Infinity, Record, TableDef, Value, ValueType};
 
 const META_PREFIX: u32 = 1;
@@ -29,12 +28,11 @@ pub enum Direction {
 
 pub struct Scanner<'a> {
     kv_transaction: &'a KvTransaction<'a>,
-    cursor: BTreeCursor<'a, FilePager>,
+    cursor: CombinedCursor<'a>,
     table_def: TableDef,
     index: IndexId,
     direction: Direction,
     stop_key: Bound<Vec<u8>>,
-    has_started: bool,
     is_finished: bool,
 }
 
@@ -175,7 +173,6 @@ impl DatabaseTransaction<'_> {
             index,
             direction,
             stop_key,
-            has_started: false,
             is_finished: false,
         })
     }
@@ -228,11 +225,11 @@ impl DatabaseTransaction<'_> {
     }
 
     fn find_first_key(&self, table_def: &TableDef) -> Result<Option<Vec<u8>>> {
-        let cursor = self
+        let mut cursor = self
             .kv_transaction
             .seek(&table_def.encode_start_key(), Comparison::GreaterEqual)?;
 
-        let Some((key, _)) = cursor.current() else {
+        let Some((key, _)) = cursor.next().transpose()? else {
             return Ok(None);
         };
 
@@ -456,21 +453,8 @@ impl Scanner<'_> {
         }
     }
 
-    fn move_cursor(&mut self) -> Result<()> {
-        match self.direction {
-            Direction::Ascending => self.cursor.move_next(),
-            Direction::Descending => self.cursor.move_prev(),
-        }
-    }
-
-    fn read_current_row(&mut self) -> Result<Option<Record>> {
-        if self.has_started {
-            self.move_cursor()?;
-        }
-
-        self.has_started = true;
-
-        let Some((key, encoded)) = self.cursor.current() else {
+    fn read_next_row(&mut self) -> Result<Option<Record>> {
+        let Some((key, val)) = self.cursor.next().transpose()? else {
             return Ok(None);
         };
 
@@ -481,10 +465,7 @@ impl Scanner<'_> {
         let primary_key_values = self.table_def.decode_index_key(self.index, key)?;
 
         if self.index == IndexId::PrimaryKey {
-            return self
-                .table_def
-                .decode_row(primary_key_values, encoded)
-                .map(Some);
+            return self.table_def.decode_row(primary_key_values, val).map(Some);
         }
 
         let row_key = self.table_def.encode_key(&primary_key_values);
@@ -504,7 +485,7 @@ impl Iterator for Scanner<'_> {
             return None;
         }
 
-        let row = self.read_current_row().transpose();
+        let row = self.read_next_row().transpose();
 
         if !matches!(row, Some(Ok(_))) {
             self.is_finished = true;
@@ -1609,22 +1590,16 @@ mod tests {
 
     fn collect_age_index_keys(tx: &DatabaseTransaction) -> Vec<Vec<u8>> {
         let index_prefix = (FIRST_USER_PREFIX + 1).to_be_bytes();
-        let mut cursor = tx
+        let cursor = tx
             .kv_transaction
             .seek(&index_prefix, Comparison::GreaterEqual)
             .unwrap();
-        let mut index_keys = Vec::new();
 
-        while let Some((key, _)) = cursor.current() {
-            if !key.starts_with(&index_prefix) {
-                break;
-            }
-
-            index_keys.push(key.to_vec());
-            cursor.move_next().unwrap();
-        }
-
-        index_keys
+        cursor
+            .map(|entry| entry.unwrap().0)
+            .take_while(|key| key.starts_with(&index_prefix))
+            .map(<[u8]>::to_vec)
+            .collect()
     }
 
     fn build_user_row(name: &str, age: i64) -> Record {

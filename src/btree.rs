@@ -150,11 +150,11 @@ fn read(pager: &impl Pager, id: PageId) -> Result<Node<&[u8]>> {
     Node::read(pager.get(id)?)
 }
 
-fn key_is_valid(key: &[u8]) -> bool {
+pub(crate) fn key_is_valid(key: &[u8]) -> bool {
     !key.is_empty() && key.len() <= MAX_KEY_SIZE
 }
 
-fn val_is_valid(val: &[u8]) -> bool {
+pub(crate) fn val_is_valid(val: &[u8]) -> bool {
     val.len() <= MAX_VAL_SIZE
 }
 
