@@ -18,20 +18,23 @@ mod cursor;
 pub use cursor::CombinedCursor;
 
 pub const MAGIC: &[u8; 8] = b"SandroDB";
-pub const FORMAT_VERSION: u64 = 2;
-pub const META_SIZE: usize = 64;
+pub const FORMAT_VERSION: u64 = 3;
+pub const META_SIZE: usize = 72;
 
 pub struct Kv {
     pager: FilePager,
     free: FreeList,
     tree: BTree,
     allocated: HashSet<PageId>,
+    version: u64,
+    ongoing_versions: BTreeMap<u64, usize>,
     failed: bool,
 }
 
 pub struct KvTransaction<'a> {
     kv: &'a mut Kv,
     snapshot_root: BTree,
+    snapshot_version: u64,
     pending_writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     state: TransactionState,
 }
@@ -42,11 +45,12 @@ enum TransactionState {
     Aborted,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 struct Meta {
     root: PageId,
     flushed: u64,
     free: FreeList,
+    version: u64,
 }
 
 impl Kv {
@@ -82,6 +86,8 @@ impl Kv {
             free,
             tree,
             allocated,
+            version: meta_on_disk.map_or(0, |meta| meta.version),
+            ongoing_versions: BTreeMap::new(),
             failed: false,
         };
 
@@ -93,8 +99,11 @@ impl Kv {
     }
 
     pub fn begin(&mut self) -> KvTransaction<'_> {
+        self.add_ongoing_version(self.version);
+
         KvTransaction {
             snapshot_root: BTree::open(self.tree.root()),
+            snapshot_version: self.version,
             kv: self,
             pending_writes: BTreeMap::new(),
             state: TransactionState::Open,
@@ -106,7 +115,28 @@ impl Kv {
             root: self.tree.root(),
             flushed: self.pager.flushed(),
             free: self.free,
+            version: self.version,
         }
+    }
+
+    fn add_ongoing_version(&mut self, version: u64) {
+        *self.ongoing_versions.entry(version).or_insert(0) += 1;
+    }
+
+    fn remove_ongoing_version(&mut self, version: u64) {
+        let Some(count) = self.ongoing_versions.get_mut(&version) else {
+            return;
+        };
+
+        *count -= 1;
+
+        if *count == 0 {
+            self.ongoing_versions.remove(&version);
+        }
+    }
+
+    fn find_oldest_version(&self) -> Option<u64> {
+        self.ongoing_versions.keys().next().copied()
     }
 
     fn write_changes(&mut self, before: Meta) -> io::Result<()> {
@@ -137,6 +167,7 @@ impl Kv {
         self.pager.discard(before.flushed);
         self.tree = BTree::open(before.root);
         self.free = before.free;
+        self.version = before.version;
         self.allocated.clear();
     }
 }
@@ -190,16 +221,22 @@ impl KvTransaction<'_> {
     pub fn commit(mut self) -> Result<()> {
         self.reject_aborted()?;
 
+        if self.pending_writes.is_empty() {
+            return Ok(());
+        }
+
         let before = self.kv.capture_meta();
+        let oldest_version = self.kv.find_oldest_version().unwrap_or(self.kv.version);
+
+        self.kv.free.set_max_reusable_version(oldest_version);
+        self.kv.free.set_commit_version(self.kv.version + 1);
 
         if let Err(error) = self.apply_pending_writes() {
             self.kv.revert(before);
             return Err(error);
         }
 
-        if self.kv.capture_meta() == before {
-            return Ok(());
-        }
+        self.kv.version += 1;
 
         if let Err(error) = self.kv.write_changes(before) {
             self.kv.revert(before);
@@ -276,6 +313,12 @@ impl KvTransaction<'_> {
     }
 }
 
+impl Drop for KvTransaction<'_> {
+    fn drop(&mut self) {
+        self.kv.remove_ongoing_version(self.snapshot_version);
+    }
+}
+
 fn open_file_synced(path: &Path) -> io::Result<File> {
     let dir = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -315,9 +358,19 @@ impl Meta {
         let (words, _) = page.as_chunks::<8>();
         let fields: [u64; META_SIZE / 8] =
             std::array::from_fn(|position| u64::from_le_bytes(words[position]));
-        let [magic, version, root, flushed, free_list @ ..] = fields;
+        let [
+            magic,
+            format,
+            root,
+            flushed,
+            head_page,
+            head_seq,
+            tail_page,
+            tail_seq,
+            version,
+        ] = fields;
 
-        let header_valid = magic == u64::from_le_bytes(*MAGIC) && version == FORMAT_VERSION;
+        let header_valid = magic == u64::from_le_bytes(*MAGIC) && format == FORMAT_VERSION;
         let fits_in_file = byte_size(flushed) <= file_size;
 
         if !header_valid || !fits_in_file {
@@ -325,12 +378,14 @@ impl Meta {
         }
 
         let root = PageId::from_disk(root, flushed).ok_or(Error::BadFile)?;
-        let free = FreeList::from_disk(free_list, flushed).ok_or(Error::BadFile)?;
+        let free = FreeList::from_disk([head_page, head_seq, tail_page, tail_seq], flushed)
+            .ok_or(Error::BadFile)?;
 
         Ok(Meta {
             root,
             flushed,
             free,
+            version,
         })
     }
 
@@ -345,6 +400,7 @@ impl Meta {
             head_seq,
             tail_page,
             tail_seq,
+            self.version,
         ];
         let mut page = [0; META_SIZE];
 
@@ -409,6 +465,17 @@ mod tests {
     }
 
     #[test]
+    fn begin_should_track_transaction_version() {
+        let path = temp_path();
+        let mut kv = Kv::open(&path).unwrap();
+        commit_insert(&mut kv, b"a", b"1");
+
+        let tx = kv.begin();
+
+        assert_eq!(tx.kv.find_oldest_version(), Some(1));
+    }
+
+    #[test]
     fn commit_should_fail_after_failed_operation() {
         let path = temp_path();
         let mut kv = Kv::open(&path).unwrap();
@@ -444,6 +511,19 @@ mod tests {
     }
 
     #[test]
+    fn commit_should_keep_version_when_nothing_changes() {
+        let path = temp_path();
+        let mut kv = Kv::open(&path).unwrap();
+        commit_insert(&mut kv, b"a", b"1");
+        let mut tx = kv.begin();
+        tx.insert(b"a", b"2", UpdateMode::InsertOnly).unwrap();
+
+        tx.commit().unwrap();
+
+        assert_eq!(kv.version, 1);
+    }
+
+    #[test]
     fn commit_should_skip_write_when_nothing_changes() {
         let path = temp_path();
         let mut kv = Kv::open(&path).unwrap();
@@ -472,6 +552,22 @@ mod tests {
         assert!(matches!(tx.commit(), Err(Error::Io(_))));
 
         assert_kv_get(&mut kv, "a", "1");
+
+        unvassourate_writes(&kv, saved_fd);
+    }
+
+    #[test]
+    fn commit_should_keep_version_on_failure() {
+        let path = temp_path();
+        let mut kv = Kv::open(&path).unwrap();
+        commit_insert(&mut kv, b"a", b"1");
+        let saved_fd = vassourate_writes(&kv, &path);
+        let mut tx = kv.begin();
+        tx.insert(b"a", b"2", UpdateMode::Upsert).unwrap();
+
+        assert!(matches!(tx.commit(), Err(Error::Io(_))));
+
+        assert_eq!(kv.version, 1);
 
         unvassourate_writes(&kv, saved_fd);
     }
@@ -547,13 +643,15 @@ mod tests {
             .collect();
 
         assert_eq!(&meta[..8], b"SandroDB");
-        assert_eq!(fields[1], 2);
+        assert_eq!(fields[1], FORMAT_VERSION);
         assert_eq!(fields[2], kv.tree.root().raw());
         assert_eq!(fields[3], kv.pager.flushed());
 
         for (position, field) in kv.free.to_disk().into_iter().enumerate() {
             assert_eq!(fields[4 + position], field);
         }
+
+        assert_eq!(fields[8], kv.version);
     }
 
     #[test]
@@ -575,6 +673,29 @@ mod tests {
         tx.commit().unwrap();
 
         assert_eq!(kv.pager.flushed() - flushed_before, 1);
+    }
+
+    #[test]
+    fn commit_should_increment_version() {
+        let path = temp_path();
+        let mut kv = Kv::open(&path).unwrap();
+
+        commit_insert(&mut kv, b"a", b"1");
+
+        assert_eq!(kv.version, 1);
+    }
+
+    #[test]
+    fn commit_should_persist_version() {
+        let path = temp_path();
+        let mut kv = Kv::open(&path).unwrap();
+        commit_insert(&mut kv, b"a", b"1");
+        commit_insert(&mut kv, b"b", b"2");
+        drop(kv);
+
+        let kv = Kv::open(&path).unwrap();
+
+        assert_eq!(kv.version, 2);
     }
 
     #[test]
@@ -699,6 +820,20 @@ mod tests {
     }
 
     #[test]
+    fn commit_should_keep_pages_of_older_snapshot() {
+        let path = temp_path();
+        let mut kv = Kv::open(&path).unwrap();
+        rewrite_keys(&mut kv, 0);
+        rewrite_keys(&mut kv, 1);
+        let size = read_file_size(&kv);
+
+        kv.add_ongoing_version(kv.version);
+        rewrite_keys(&mut kv, 2);
+
+        assert!(read_file_size(&kv) > size);
+    }
+
+    #[test]
     fn commit_should_reuse_pages_after_reopen() {
         let path = temp_path();
         let mut kv = Kv::open(&path).unwrap();
@@ -725,6 +860,17 @@ mod tests {
         drop(tx);
 
         assert_eq!(kv.begin().get(b"a").unwrap(), None);
+    }
+
+    #[test]
+    fn drop_should_forget_transaction_version() {
+        let path = temp_path();
+        let mut kv = Kv::open(&path).unwrap();
+        let tx = kv.begin();
+
+        drop(tx);
+
+        assert_eq!(kv.find_oldest_version(), None);
     }
 
     #[test]
@@ -1085,7 +1231,7 @@ mod tests {
         let file = OpenOptions::new().write(true).open(path).unwrap();
         let slot = seq % crate::free_list::CAPACITY;
 
-        file.write_all_at(&[0; 8], list_page.offset() + 8 + 8 * slot)
+        file.write_all_at(&[0; 8], list_page.offset() + 8 + 16 * slot)
             .unwrap();
     }
 
