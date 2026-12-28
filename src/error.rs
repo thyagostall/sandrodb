@@ -21,6 +21,10 @@ pub enum Error {
     Conflict,
     SqlSyntax(String),
     UnsupportedSql(String),
+    UnknownColumn(String),
+    TypeMismatch(String),
+    NumericOverflow,
+    DivisionByZero,
     Io(io::Error),
 }
 
@@ -45,6 +49,10 @@ impl fmt::Display for Error {
             Error::Conflict => write!(f, "a concurrent commit changed keys this transaction read"),
             Error::SqlSyntax(reason) => write!(f, "SQL syntax error: {reason}"),
             Error::UnsupportedSql(sql) => write!(f, "unsupported SQL: {sql}"),
+            Error::UnknownColumn(column) => write!(f, "column {column} does not exist"),
+            Error::TypeMismatch(reason) => write!(f, "type mismatch: {reason}"),
+            Error::NumericOverflow => write!(f, "int64 out of range"),
+            Error::DivisionByZero => write!(f, "division by zero"),
             Error::Io(error) => write!(f, "I/O error: {error}"),
         }
     }
