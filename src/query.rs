@@ -1,3 +1,4 @@
+use serde_json::Value as JsonValue;
 use sqlparser::ast;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -39,6 +40,9 @@ pub enum BinaryOperator {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Statement {
     Select(Select),
+    Insert(Insert),
+    Update(Update),
+    Delete(Delete),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,11 +58,81 @@ pub enum SelectOutput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Insert {
+    pub table: String,
+    pub columns: Option<Vec<String>>,
+    pub rows: Vec<Vec<Expr>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Update {
+    pub assignments: Vec<Assignment>,
+    pub scan: Scan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Assignment {
+    pub column: String,
+    pub expr: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delete {
+    pub scan: Scan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scan {
     pub table: String,
     pub filter: Option<Expr>,
     pub offset: u64,
     pub limit: Option<u64>,
+}
+
+/// Rejects `sql_node` if a field outside the listed ones is filled in.
+/// Reading each listed field makes the compiler check that it exists.
+macro_rules! reject_unsupported_fields {
+    (@json $serialized_node:expr, $sql_node:expr, $($field:ident),+) => {
+        match $serialized_node {
+            Some(JsonValue::Object(fields))
+                if fields.iter().all(|(name, value)| {
+                    [$(stringify!($field)),+].contains(&name.as_str()) || is_empty_json(value)
+                }) =>
+            {
+                Ok(())
+            }
+
+            _ => Err(Error::UnsupportedSql($sql_node.to_string())),
+        }
+    };
+
+    ($sql_node:expr, $($enum_type:ident)::+ => $variant:ident { $($field:ident),+ $(,)? }) => {{
+        let sql_node = $sql_node;
+
+        match sql_node {
+            $($enum_type)::+::$variant { $($field,)+ .. } => {
+                $(let _ = $field;)+
+
+                let serialized_node = serde_json::to_value(sql_node);
+                let serialized_fields = serialized_node
+                    .as_ref()
+                    .ok()
+                    .map(|serialized_node| &serialized_node[stringify!($variant)]);
+
+                reject_unsupported_fields!(@json serialized_fields, sql_node, $($field),+)
+            }
+
+            _ => Err(Error::UnsupportedSql(sql_node.to_string())),
+        }
+    }};
+
+    ($sql_node:expr, $($node_type:ident)::+ { $($field:ident),+ $(,)? }) => {{
+        let sql_node: &$($node_type)::+ = $sql_node;
+        $(let _ = &sql_node.$field;)+
+
+        let serialized_node = serde_json::to_value(sql_node);
+        reject_unsupported_fields!(@json serialized_node.as_ref().ok(), sql_node, $($field),+)
+    }};
 }
 
 pub fn parse_expr(sql: &str) -> Result<Expr> {
@@ -83,6 +157,9 @@ pub fn parse_statement(sql: &str) -> Result<Statement> {
 
     match sql_statement {
         ast::Statement::Query(sql_query) => convert_select(sql_query).map(Statement::Select),
+        ast::Statement::Insert(sql_insert) => convert_insert(sql_insert).map(Statement::Insert),
+        ast::Statement::Update(sql_update) => convert_update(sql_update).map(Statement::Update),
+        ast::Statement::Delete(sql_delete) => convert_delete(sql_delete).map(Statement::Delete),
         _ => Err(Error::UnsupportedSql(sql_statement.to_string())),
     }
 }
@@ -92,8 +169,20 @@ fn convert_select(sql_query: &ast::Query) -> Result<Select> {
         return Err(Error::UnsupportedSql(sql_query.to_string()));
     };
 
-    if !is_plain_select(sql_query, sql_select) {
-        return Err(Error::UnsupportedSql(sql_query.to_string()));
+    reject_unsupported_fields!(sql_query, ast::Query { body, limit_clause })?;
+    reject_unsupported_fields!(
+        sql_select.as_ref(),
+        ast::Select {
+            select_token,
+            projection,
+            from,
+            selection,
+            flavor
+        }
+    )?;
+
+    if sql_select.flavor != ast::SelectFlavor::Standard {
+        return Err(Error::UnsupportedSql(sql_select.to_string()));
     }
 
     let outputs = sql_select
@@ -104,12 +193,8 @@ fn convert_select(sql_query: &ast::Query) -> Result<Select> {
     let (offset, limit) = convert_limit_clause(sql_query.limit_clause.as_ref())?;
 
     let scan = Scan {
-        table: convert_table_name(&sql_select.from)?,
-        filter: sql_select
-            .selection
-            .as_ref()
-            .map(convert_expr)
-            .transpose()?,
+        table: convert_from_clause(&sql_select.from)?,
+        filter: convert_filter(sql_select.selection.as_ref())?,
         offset,
         limit,
     };
@@ -117,45 +202,10 @@ fn convert_select(sql_query: &ast::Query) -> Result<Select> {
     Ok(Select { outputs, scan })
 }
 
-fn is_plain_select(sql_query: &ast::Query, sql_select: &ast::Select) -> bool {
-    let is_plain_query = sql_query.with.is_none()
-        && sql_query.order_by.is_none()
-        && sql_query.fetch.is_none()
-        && sql_query.locks.is_empty()
-        && sql_query.for_clause.is_none()
-        && sql_query.settings.is_none()
-        && sql_query.format_clause.is_none()
-        && sql_query.pipe_operators.is_empty();
-
-    let grouping_is_empty = sql_select.group_by == ast::GroupByExpr::Expressions(vec![], vec![])
-        && sql_select.having.is_none()
-        && sql_select.named_window.is_empty()
-        && sql_select.qualify.is_none();
-
-    let modifiers_are_empty = sql_select.distinct.is_none()
-        && sql_select.select_modifiers.is_none()
-        && sql_select.top.is_none()
-        && sql_select.into.is_none()
-        && sql_select.exclude.is_none()
-        && sql_select.value_table_mode.is_none()
-        && sql_select.optimizer_hints.is_empty()
-        && sql_select.flavor == ast::SelectFlavor::Standard;
-
-    let extra_clauses_are_empty = sql_select.lateral_views.is_empty()
-        && sql_select.prewhere.is_none()
-        && sql_select.connect_by.is_empty()
-        && sql_select.cluster_by.is_empty()
-        && sql_select.distribute_by.is_empty()
-        && sql_select.sort_by.is_empty();
-
-    is_plain_query && grouping_is_empty && modifiers_are_empty && extra_clauses_are_empty
-}
-
 fn convert_select_output(sql_select_item: &ast::SelectItem) -> Result<SelectOutput> {
     match sql_select_item {
-        ast::SelectItem::Wildcard(options)
-            if *options == ast::WildcardAdditionalOptions::default() =>
-        {
+        ast::SelectItem::Wildcard(options) => {
+            reject_unsupported_fields!(options, ast::WildcardAdditionalOptions { wildcard_token })?;
             Ok(SelectOutput::AllColumns)
         }
 
@@ -181,36 +231,175 @@ fn convert_select_output(sql_select_item: &ast::SelectItem) -> Result<SelectOutp
     }
 }
 
-fn convert_table_name(sql_from: &[ast::TableWithJoins]) -> Result<String> {
+fn convert_insert(sql_insert: &ast::Insert) -> Result<Insert> {
+    let build_unsupported_error = || Error::UnsupportedSql(sql_insert.to_string());
+
+    reject_unsupported_fields!(
+        sql_insert,
+        ast::Insert {
+            insert_token,
+            into,
+            table,
+            columns,
+            source
+        }
+    )?;
+
+    let ast::TableObject::TableName(sql_table_name) = &sql_insert.table else {
+        return Err(build_unsupported_error());
+    };
+
+    let columns = if sql_insert.columns.is_empty() {
+        None
+    } else {
+        Some(
+            sql_insert
+                .columns
+                .iter()
+                .map(convert_object_name)
+                .collect::<Result<Vec<_>>>()?,
+        )
+    };
+
+    let rows = convert_values(
+        sql_insert
+            .source
+            .as_deref()
+            .ok_or_else(build_unsupported_error)?,
+    )?;
+
+    let row_lengths_match = match &columns {
+        Some(columns) => rows.iter().all(|row| row.len() == columns.len()),
+        None => rows.iter().all(|row| row.len() == rows[0].len()),
+    };
+
+    if !row_lengths_match {
+        return Err(Error::SqlSyntax(
+            "VALUES rows must match the column count".to_string(),
+        ));
+    }
+
+    Ok(Insert {
+        table: convert_object_name(sql_table_name)?,
+        columns,
+        rows,
+    })
+}
+
+fn convert_values(sql_query: &ast::Query) -> Result<Vec<Vec<Expr>>> {
+    let ast::SetExpr::Values(sql_values) = sql_query.body.as_ref() else {
+        return Err(Error::UnsupportedSql(sql_query.to_string()));
+    };
+
+    reject_unsupported_fields!(sql_query, ast::Query { body })?;
+    reject_unsupported_fields!(sql_values, ast::Values { rows })?;
+
+    sql_values
+        .rows
+        .iter()
+        .map(|sql_row| sql_row.content.iter().map(convert_expr).collect())
+        .collect()
+}
+
+fn convert_update(sql_update: &ast::Update) -> Result<Update> {
+    reject_unsupported_fields!(
+        sql_update,
+        ast::Update {
+            update_token,
+            table,
+            assignments,
+            selection,
+            limit
+        }
+    )?;
+
+    let assignments = sql_update
+        .assignments
+        .iter()
+        .map(convert_assignment)
+        .collect::<Result<_>>()?;
+
+    let scan = Scan {
+        table: convert_table_name(&sql_update.table)?,
+        filter: convert_filter(sql_update.selection.as_ref())?,
+        offset: 0,
+        limit: convert_limit(sql_update.limit.as_ref())?,
+    };
+
+    Ok(Update { assignments, scan })
+}
+
+fn convert_assignment(sql_assignment: &ast::Assignment) -> Result<Assignment> {
+    let ast::AssignmentTarget::ColumnName(sql_column_name) = &sql_assignment.target else {
+        return Err(Error::UnsupportedSql(sql_assignment.to_string()));
+    };
+
+    Ok(Assignment {
+        column: convert_object_name(sql_column_name)?,
+        expr: convert_expr(&sql_assignment.value)?,
+    })
+}
+
+fn convert_delete(sql_delete: &ast::Delete) -> Result<Delete> {
+    reject_unsupported_fields!(
+        sql_delete,
+        ast::Delete {
+            delete_token,
+            from,
+            selection,
+            limit
+        }
+    )?;
+
+    let (ast::FromTable::WithFromKeyword(sql_from) | ast::FromTable::WithoutKeyword(sql_from)) =
+        &sql_delete.from;
+
+    let scan = Scan {
+        table: convert_from_clause(sql_from)?,
+        filter: convert_filter(sql_delete.selection.as_ref())?,
+        offset: 0,
+        limit: convert_limit(sql_delete.limit.as_ref())?,
+    };
+
+    Ok(Delete { scan })
+}
+
+fn convert_from_clause(sql_from: &[ast::TableWithJoins]) -> Result<String> {
     let [sql_table_with_joins] = sql_from else {
         return Err(Error::UnsupportedSql(
             "expected exactly one table in FROM".to_string(),
         ));
     };
 
-    let build_unsupported_error = || Error::UnsupportedSql(sql_table_with_joins.to_string());
+    convert_table_name(sql_table_with_joins)
+}
 
-    let ast::TableWithJoins {
-        relation:
-            ast::TableFactor::Table {
-                name,
-                alias: None,
-                args: None,
-                ..
-            },
-        joins,
-    } = sql_table_with_joins
-    else {
-        return Err(build_unsupported_error());
+fn convert_table_name(sql_table_with_joins: &ast::TableWithJoins) -> Result<String> {
+    reject_unsupported_fields!(sql_table_with_joins, ast::TableWithJoins { relation })?;
+
+    let ast::TableFactor::Table { name, .. } = &sql_table_with_joins.relation else {
+        return Err(Error::UnsupportedSql(sql_table_with_joins.to_string()));
     };
 
-    let [ast::ObjectNamePart::Identifier(identifier)] = name.0.as_slice() else {
-        return Err(build_unsupported_error());
-    };
+    reject_unsupported_fields!(&sql_table_with_joins.relation, ast::TableFactor => Table { name })?;
+    convert_object_name(name)
+}
 
-    if !joins.is_empty() {
-        return Err(build_unsupported_error());
+fn is_empty_json(value: &JsonValue) -> bool {
+    match value {
+        JsonValue::Null => true,
+        JsonValue::Bool(flag) => !flag,
+        JsonValue::Number(_) => false,
+        JsonValue::String(text) => text.is_empty(),
+        JsonValue::Array(items) => items.iter().all(is_empty_json),
+        JsonValue::Object(fields) => fields.values().all(is_empty_json),
     }
+}
+
+fn convert_object_name(sql_name: &ast::ObjectName) -> Result<String> {
+    let [ast::ObjectNamePart::Identifier(identifier)] = sql_name.0.as_slice() else {
+        return Err(Error::UnsupportedSql(sql_name.to_string()));
+    };
 
     Ok(identifier.value.clone())
 }
@@ -229,13 +418,21 @@ fn convert_limit_clause(sql_limit_clause: Option<&ast::LimitClause>) -> Result<(
                 None => 0,
             };
 
-            let limit = limit.as_ref().map(convert_row_count).transpose()?;
+            let limit = convert_limit(limit.as_ref())?;
 
             Ok((offset, limit))
         }
 
         Some(sql_limit_clause) => Err(Error::UnsupportedSql(sql_limit_clause.to_string())),
     }
+}
+
+fn convert_filter(sql_selection: Option<&ast::Expr>) -> Result<Option<Expr>> {
+    sql_selection.map(convert_expr).transpose()
+}
+
+fn convert_limit(sql_limit: Option<&ast::Expr>) -> Result<Option<u64>> {
+    sql_limit.map(convert_row_count).transpose()
 }
 
 fn convert_row_count(sql_expr: &ast::Expr) -> Result<u64> {
@@ -741,10 +938,203 @@ mod tests {
         assert_eq!((select.scan.offset, select.scan.limit), (5, Some(10)));
     }
 
-    fn parse_select(sql: &str) -> Select {
-        let Statement::Select(select) = parse_statement(sql).unwrap();
+    #[test]
+    fn insert_should_reject_select_source() {
+        assert_unsupported("INSERT INTO users SELECT a FROM orders");
+    }
 
-        select
+    #[test]
+    fn insert_should_reject_on_conflict() {
+        assert_unsupported("INSERT INTO users VALUES (1) ON CONFLICT DO NOTHING");
+    }
+
+    #[test]
+    fn insert_should_reject_returning() {
+        assert_unsupported("INSERT INTO users VALUES (1) RETURNING a");
+    }
+
+    #[test]
+    fn insert_should_reject_qualified_table() {
+        assert_unsupported("INSERT INTO public.users VALUES (1)");
+    }
+
+    #[test]
+    fn insert_should_reject_row_longer_than_columns() {
+        assert!(matches!(
+            parse_statement("INSERT INTO users (name) VALUES ('ana', 30)"),
+            Err(Error::SqlSyntax(_))
+        ));
+    }
+
+    #[test]
+    fn insert_should_reject_rows_of_different_lengths() {
+        assert!(matches!(
+            parse_statement("INSERT INTO users VALUES ('ana', 30), ('bob')"),
+            Err(Error::SqlSyntax(_))
+        ));
+    }
+
+    #[test]
+    fn insert_should_leave_columns_empty_when_omitted() {
+        let insert = parse_insert("INSERT INTO users VALUES ('ana', 30)");
+
+        assert_eq!(insert.columns, None);
+    }
+
+    #[test]
+    fn insert_should_parse_columns_and_rows() {
+        let insert = parse_insert("INSERT INTO users (name, age) VALUES ('ana', 30), ('bob', -1)");
+
+        assert_eq!(
+            insert,
+            Insert {
+                table: "users".to_string(),
+                columns: Some(vec!["name".to_string(), "age".to_string()]),
+                rows: vec![
+                    vec![
+                        Expr::Literal(Value::Bytes(b"ana".to_vec())),
+                        build_int64(30)
+                    ],
+                    vec![
+                        Expr::Literal(Value::Bytes(b"bob".to_vec())),
+                        build_int64(-1)
+                    ],
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn update_should_reject_from() {
+        assert_unsupported("UPDATE users SET age = 1 FROM orders");
+    }
+
+    #[test]
+    fn update_should_reject_returning() {
+        assert_unsupported("UPDATE users SET age = 1 RETURNING age");
+    }
+
+    #[test]
+    fn update_should_reject_tuple_assignment() {
+        assert_unsupported("UPDATE users SET (name, age) = ('ana', 1)");
+    }
+
+    #[test]
+    fn update_should_parse_assignments_without_filter() {
+        let update = parse_update("UPDATE users SET age = age + 1, name = 'ana'");
+
+        assert_eq!(
+            update,
+            Update {
+                assignments: vec![
+                    Assignment {
+                        column: "age".to_string(),
+                        expr: build_binary(
+                            BinaryOperator::Add,
+                            build_column("age"),
+                            build_int64(1)
+                        ),
+                    },
+                    Assignment {
+                        column: "name".to_string(),
+                        expr: Expr::Literal(Value::Bytes(b"ana".to_vec())),
+                    },
+                ],
+                scan: build_users_scan(None, None),
+            }
+        );
+    }
+
+    #[test]
+    fn update_should_parse_where_and_limit() {
+        let update = parse_update("UPDATE users SET age = 1 WHERE age > 30 LIMIT 2");
+
+        assert_eq!(
+            update.scan,
+            build_users_scan(
+                Some(build_binary(
+                    BinaryOperator::Greater,
+                    build_column("age"),
+                    build_int64(30)
+                )),
+                Some(2)
+            )
+        );
+    }
+
+    #[test]
+    fn delete_should_reject_using() {
+        assert_unsupported("DELETE FROM users USING orders");
+    }
+
+    #[test]
+    fn delete_should_reject_returning() {
+        assert_unsupported("DELETE FROM users RETURNING age");
+    }
+
+    #[test]
+    fn delete_should_parse_table_without_filter() {
+        let delete = parse_delete("DELETE FROM users");
+
+        assert_eq!(delete.scan, build_users_scan(None, None));
+    }
+
+    #[test]
+    fn delete_should_parse_where_and_limit() {
+        let delete = parse_delete("DELETE FROM users WHERE age > 30 LIMIT 2");
+
+        assert_eq!(
+            delete.scan,
+            build_users_scan(
+                Some(build_binary(
+                    BinaryOperator::Greater,
+                    build_column("age"),
+                    build_int64(30)
+                )),
+                Some(2)
+            )
+        );
+    }
+
+    fn parse_select(sql: &str) -> Select {
+        match parse_statement(sql).unwrap() {
+            Statement::Select(select) => select,
+            statement => panic!("expected SELECT, got {statement:?}"),
+        }
+    }
+
+    fn parse_insert(sql: &str) -> Insert {
+        match parse_statement(sql).unwrap() {
+            Statement::Insert(insert) => insert,
+            statement => panic!("expected INSERT, got {statement:?}"),
+        }
+    }
+
+    fn parse_update(sql: &str) -> Update {
+        match parse_statement(sql).unwrap() {
+            Statement::Update(update) => update,
+            statement => panic!("expected UPDATE, got {statement:?}"),
+        }
+    }
+
+    fn parse_delete(sql: &str) -> Delete {
+        match parse_statement(sql).unwrap() {
+            Statement::Delete(delete) => delete,
+            statement => panic!("expected DELETE, got {statement:?}"),
+        }
+    }
+
+    fn build_users_scan(filter: Option<Expr>, limit: Option<u64>) -> Scan {
+        Scan {
+            table: "users".to_string(),
+            filter,
+            offset: 0,
+            limit,
+        }
+    }
+
+    fn build_int64(number: i64) -> Expr {
+        Expr::Literal(Value::Int64(number))
     }
 
     fn assert_unsupported(sql: &str) {
