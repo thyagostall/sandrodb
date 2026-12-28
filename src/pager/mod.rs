@@ -36,8 +36,11 @@ pub fn byte_size(page_count: u64) -> u64 {
     page_count * PAGE_SIZE as u64
 }
 
-pub trait Pager {
+pub trait PageReader {
     fn get(&self, id: PageId) -> Result<&Page>;
+}
+
+pub trait Pager: PageReader {
     fn store(&mut self, page: &Page) -> Result<PageId>;
     fn get_mut(&mut self, id: PageId) -> Result<&mut Page>;
     fn free(&mut self, id: PageId) -> Result<()>;

@@ -1,10 +1,11 @@
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
+use std::sync::Arc;
 
 use memmap2::{Mmap, MmapOptions};
 
-use super::{PageId, Pager, byte_size};
+use super::{PageId, PageReader, Pager, byte_size};
 use crate::error::{Error, Result};
 use crate::node::{PAGE_SIZE, Page};
 
@@ -18,13 +19,18 @@ const _: () = assert!(
 pub struct FilePager {
     file: File,
 
-    chunks: Vec<Mmap>,
+    chunks: Vec<Arc<Mmap>>,
     chunks_byte_size: u64,
 
     flushed: u64,
     appended: u64,
 
     pending: Vec<PendingPage>,
+}
+
+pub struct SnapshotPager {
+    chunks: Vec<Arc<Mmap>>,
+    flushed: u64,
 }
 
 struct PendingPage {
@@ -53,6 +59,13 @@ impl FilePager {
 
     pub fn file(&self) -> &File {
         &self.file
+    }
+
+    pub fn capture_snapshot(&self) -> SnapshotPager {
+        SnapshotPager {
+            chunks: self.chunks.clone(),
+            flushed: self.flushed,
+        }
     }
 
     pub fn write(&mut self) -> io::Result<()> {
@@ -84,8 +97,8 @@ impl FilePager {
             alloc *= 2;
         }
 
-        // SAFETY: the file is only written through this pager, and only by write, which
-        // takes &mut self, so no page borrowed from the mapping can change underneath.
+        // SAFETY: the file is only written through this pager, and write never overwrites a page
+        // an open snapshot can read.
         let chunk = unsafe {
             MmapOptions::new()
                 .offset(self.chunks_byte_size)
@@ -93,7 +106,7 @@ impl FilePager {
                 .map(&self.file)?
         };
 
-        self.chunks.push(chunk);
+        self.chunks.push(Arc::new(chunk));
         self.chunks_byte_size += alloc;
         Ok(())
     }
@@ -108,34 +121,46 @@ impl FilePager {
     }
 }
 
-impl Pager for FilePager {
+impl PageReader for FilePager {
     fn get(&self, id: PageId) -> Result<&Page> {
         if let Some(index) = self.find_pending(id) {
             return Ok(&self.pending[index].page);
         }
 
-        if id.raw() >= self.flushed {
-            return Err(Error::Corrupt);
-        }
+        read_mapped_page(&self.chunks, self.flushed, id)
+    }
+}
 
-        let offset = id.offset();
-        let mut chunk_start = 0;
+impl PageReader for SnapshotPager {
+    fn get(&self, id: PageId) -> Result<&Page> {
+        read_mapped_page(&self.chunks, self.flushed, id)
+    }
+}
 
-        for chunk in &self.chunks {
-            let chunk_end = chunk_start + chunk.len() as u64;
-
-            if offset < chunk_end {
-                let start = (offset - chunk_start) as usize;
-
-                return Ok(chunk[start..start + PAGE_SIZE].try_into().unwrap());
-            }
-
-            chunk_start = chunk_end;
-        }
-
-        unreachable!("every flushed page is mapped");
+fn read_mapped_page(chunks: &[Arc<Mmap>], flushed: u64, id: PageId) -> Result<&Page> {
+    if id.raw() >= flushed {
+        return Err(Error::Corrupt);
     }
 
+    let offset = id.offset();
+    let mut chunk_start = 0;
+
+    for chunk in chunks {
+        let chunk_end = chunk_start + chunk.len() as u64;
+
+        if offset < chunk_end {
+            let start = (offset - chunk_start) as usize;
+
+            return Ok(chunk[start..start + PAGE_SIZE].try_into().unwrap());
+        }
+
+        chunk_start = chunk_end;
+    }
+
+    unreachable!("every flushed page is mapped");
+}
+
+impl Pager for FilePager {
     fn store(&mut self, page: &Page) -> Result<PageId> {
         let id = PageId::new(self.flushed + self.appended);
         self.appended += 1;

@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use super::{PageId, Pager};
+use super::{PageId, PageReader, Pager};
 use crate::error::Result;
 use crate::free_list::FreeList;
 use crate::node::Page;
@@ -25,11 +25,13 @@ impl<'a, P: Pager> RecyclePager<'a, P> {
     }
 }
 
-impl<P: Pager> Pager for RecyclePager<'_, P> {
+impl<P: Pager> PageReader for RecyclePager<'_, P> {
     fn get(&self, id: PageId) -> Result<&Page> {
         self.inner.get(id)
     }
+}
 
+impl<P: Pager> Pager for RecyclePager<'_, P> {
     fn store(&mut self, page: &Page) -> Result<PageId> {
         let id = match self.free.pop(self.inner)? {
             Some(id) => {

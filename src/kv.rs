@@ -3,13 +3,14 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 
 use crate::btree::{
     BTree, Comparison, InsertOutcome, RemoveOutcome, UpdateMode, key_is_valid, val_is_valid,
 };
 use crate::error::{Error, Result};
 use crate::free_list::FreeList;
-use crate::pager::file::FilePager;
+use crate::pager::file::{FilePager, SnapshotPager};
 use crate::pager::recycle::RecyclePager;
 use crate::pager::{PageId, byte_size};
 
@@ -22,6 +23,10 @@ pub const FORMAT_VERSION: u64 = 3;
 pub const META_SIZE: usize = 72;
 
 pub struct Kv {
+    state: Mutex<KvState>,
+}
+
+struct KvState {
     pager: FilePager,
     free: FreeList,
     tree: BTree,
@@ -32,8 +37,9 @@ pub struct Kv {
 }
 
 pub struct KvTransaction<'a> {
-    kv: &'a mut Kv,
+    kv: &'a Kv,
     snapshot_root: BTree,
+    snapshot_pages: SnapshotPager,
     snapshot_version: u64,
     pending_writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     state: TransactionState,
@@ -81,7 +87,7 @@ impl Kv {
             Some(meta) => (meta.free, BTree::open(meta.root)),
         };
 
-        let mut kv = Kv {
+        let mut state = KvState {
             pager,
             free,
             tree,
@@ -92,24 +98,38 @@ impl Kv {
         };
 
         if meta_on_disk.is_none() {
-            kv.write_pages_and_meta()?;
+            state.write_pages_and_meta()?;
         }
 
-        Ok(kv)
+        Ok(Kv {
+            state: Mutex::new(state),
+        })
     }
 
-    pub fn begin(&mut self) -> KvTransaction<'_> {
-        self.add_ongoing_version(self.version);
+    pub fn begin(&self) -> KvTransaction<'_> {
+        let mut state = self.lock_state();
+        let version = state.version;
+
+        state.add_ongoing_version(version);
 
         KvTransaction {
-            snapshot_root: BTree::open(self.tree.root()),
-            snapshot_version: self.version,
             kv: self,
+            snapshot_root: BTree::open(state.tree.root()),
+            snapshot_pages: state.pager.capture_snapshot(),
+            snapshot_version: version,
             pending_writes: BTreeMap::new(),
             state: TransactionState::Open,
         }
     }
 
+    fn lock_state(&self) -> MutexGuard<'_, KvState> {
+        self.state
+            .lock()
+            .expect("a thread panicked while holding the KV state")
+    }
+}
+
+impl KvState {
     fn capture_meta(&self) -> Meta {
         Meta {
             root: self.tree.root(),
@@ -170,6 +190,34 @@ impl Kv {
         self.version = before.version;
         self.allocated.clear();
     }
+
+    fn apply_pending_writes(
+        &mut self,
+        pending_writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    ) -> Result<()> {
+        let KvState {
+            pager,
+            free,
+            tree,
+            allocated,
+            ..
+        } = self;
+
+        for (key, pending_val) in pending_writes {
+            let mut pager = RecyclePager::new(pager, free, allocated);
+
+            match pending_val {
+                Some(val) => {
+                    tree.insert(&mut pager, key, val, UpdateMode::Upsert)?;
+                }
+                None => {
+                    tree.remove(&mut pager, key)?;
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 impl KvTransaction<'_> {
@@ -178,7 +226,7 @@ impl KvTransaction<'_> {
 
         match self.pending_writes.get(key) {
             Some(pending_val) => Ok(pending_val.as_deref()),
-            None => self.snapshot_root.get(&self.kv.pager, key),
+            None => self.snapshot_root.get(&self.snapshot_pages, key),
         }
     }
 
@@ -187,7 +235,7 @@ impl KvTransaction<'_> {
 
         CombinedCursor::seek(
             &self.snapshot_root,
-            &self.kv.pager,
+            &self.snapshot_pages,
             &self.pending_writes,
             key,
             comparison,
@@ -218,28 +266,30 @@ impl KvTransaction<'_> {
         outcome
     }
 
-    pub fn commit(mut self) -> Result<()> {
+    pub fn commit(self) -> Result<()> {
         self.reject_aborted()?;
 
         if self.pending_writes.is_empty() {
             return Ok(());
         }
 
-        let before = self.kv.capture_meta();
-        let oldest_version = self.kv.find_oldest_version().unwrap_or(self.kv.version);
+        let mut state = self.kv.lock_state();
+        let before = state.capture_meta();
+        let oldest_version = state.find_oldest_version().unwrap_or(state.version);
+        let commit_version = state.version + 1;
 
-        self.kv.free.set_max_reusable_version(oldest_version);
-        self.kv.free.set_commit_version(self.kv.version + 1);
+        state.free.set_max_reusable_version(oldest_version);
+        state.free.set_commit_version(commit_version);
 
-        if let Err(error) = self.apply_pending_writes() {
-            self.kv.revert(before);
+        if let Err(error) = state.apply_pending_writes(&self.pending_writes) {
+            state.revert(before);
             return Err(error);
         }
 
-        self.kv.version += 1;
+        state.version = commit_version;
 
-        if let Err(error) = self.kv.write_changes(before) {
-            self.kv.revert(before);
+        if let Err(error) = state.write_changes(before) {
+            state.revert(before);
             return Err(error.into());
         }
 
@@ -248,25 +298,6 @@ impl KvTransaction<'_> {
 
     pub fn abort(self) {
         drop(self);
-    }
-
-    fn apply_pending_writes(&mut self) -> Result<()> {
-        let kv = &mut *self.kv;
-
-        for (key, pending_val) in &self.pending_writes {
-            let mut pager = RecyclePager::new(&mut kv.pager, &mut kv.free, &mut kv.allocated);
-
-            match pending_val {
-                Some(val) => {
-                    kv.tree.insert(&mut pager, key, val, UpdateMode::Upsert)?;
-                }
-                None => {
-                    kv.tree.remove(&mut pager, key)?;
-                }
-            }
-        }
-
-        Ok(())
     }
 
     fn add_pending_insert(
@@ -315,7 +346,9 @@ impl KvTransaction<'_> {
 
 impl Drop for KvTransaction<'_> {
     fn drop(&mut self) {
-        self.kv.remove_ongoing_version(self.snapshot_version);
+        self.kv
+            .lock_state()
+            .remove_ongoing_version(self.snapshot_version);
     }
 }
 
@@ -423,11 +456,13 @@ mod tests {
     const MANY: usize = 2000;
     const REWRITE_KEYS: usize = 500;
     const ROUNDS: usize = 4;
+    const THREADS: usize = 4;
+    const KEYS_PER_THREAD: usize = 50;
 
     #[test]
     fn abort_should_discard_inserts() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
         let mut tx = kv.begin();
         tx.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
 
@@ -439,46 +474,46 @@ mod tests {
     #[test]
     fn abort_should_leave_tree_unchanged() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
-        let before = kv.capture_meta().encode();
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
+        let before = kv.lock_state().capture_meta().encode();
         let mut tx = kv.begin();
         tx.insert(b"b", b"2", UpdateMode::Upsert).unwrap();
         tx.remove(b"a").unwrap();
 
         tx.abort();
 
-        assert_eq!(kv.capture_meta().encode(), before);
+        assert_eq!(kv.lock_state().capture_meta().encode(), before);
     }
 
     #[test]
     fn abort_should_keep_committed_values() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
         let mut tx = kv.begin();
         tx.insert(b"a", b"2", UpdateMode::Upsert).unwrap();
 
         tx.abort();
 
-        assert_kv_get(&mut kv, "a", "1");
+        assert_kv_get(&kv, "a", "1");
     }
 
     #[test]
     fn begin_should_track_transaction_version() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
 
         let tx = kv.begin();
 
-        assert_eq!(tx.kv.find_oldest_version(), Some(1));
+        assert_eq!(tx.kv.lock_state().find_oldest_version(), Some(1));
     }
 
     #[test]
     fn commit_should_fail_after_failed_operation() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
         let mut tx = kv.begin();
         tx.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
         tx.insert(b"", b"2", UpdateMode::Upsert).unwrap_err();
@@ -491,43 +526,43 @@ mod tests {
     #[test]
     fn commit_should_keep_state_when_free_list_is_corrupt() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
-        commit_insert(&mut kv, b"a", b"2");
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
+        commit_insert(&kv, b"a", b"2");
 
-        let [head_page, head_seq, ..] = kv.free.to_disk();
+        let [head_page, head_seq, ..] = kv.lock_state().free.to_disk();
         drop(kv);
         zero_free_list_item(&path, PageId::new(head_page), head_seq);
 
-        let mut kv = Kv::open(&path).unwrap();
-        let before = kv.capture_meta().encode();
+        let kv = Kv::open(&path).unwrap();
+        let before = kv.lock_state().capture_meta().encode();
         let mut tx = kv.begin();
         tx.insert(b"b", b"2", UpdateMode::Upsert).unwrap();
 
         let committed = tx.commit();
 
         assert!(matches!(committed, Err(Error::Corrupt)));
-        assert_eq!(kv.capture_meta().encode(), before);
+        assert_eq!(kv.lock_state().capture_meta().encode(), before);
     }
 
     #[test]
     fn commit_should_keep_version_when_nothing_changes() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
         let mut tx = kv.begin();
         tx.insert(b"a", b"2", UpdateMode::InsertOnly).unwrap();
 
         tx.commit().unwrap();
 
-        assert_eq!(kv.version, 1);
+        assert_eq!(kv.lock_state().version, 1);
     }
 
     #[test]
     fn commit_should_skip_write_when_nothing_changes() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
         let saved_fd = vassourate_writes(&kv, &path);
         let mut tx = kv.begin();
 
@@ -543,15 +578,15 @@ mod tests {
     #[test]
     fn commit_should_keep_old_value_on_failure() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
         let saved_fd = vassourate_writes(&kv, &path);
         let mut tx = kv.begin();
         tx.insert(b"a", b"2", UpdateMode::Upsert).unwrap();
 
         assert!(matches!(tx.commit(), Err(Error::Io(_))));
 
-        assert_kv_get(&mut kv, "a", "1");
+        assert_kv_get(&kv, "a", "1");
 
         unvassourate_writes(&kv, saved_fd);
     }
@@ -559,15 +594,15 @@ mod tests {
     #[test]
     fn commit_should_keep_version_on_failure() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
         let saved_fd = vassourate_writes(&kv, &path);
         let mut tx = kv.begin();
         tx.insert(b"a", b"2", UpdateMode::Upsert).unwrap();
 
         assert!(matches!(tx.commit(), Err(Error::Io(_))));
 
-        assert_eq!(kv.version, 1);
+        assert_eq!(kv.lock_state().version, 1);
 
         unvassourate_writes(&kv, saved_fd);
     }
@@ -575,17 +610,17 @@ mod tests {
     #[test]
     fn commit_should_restore_free_list_on_failure() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        rewrite_keys(&mut kv, 0);
-        rewrite_keys(&mut kv, 1);
-        let before = kv.free;
+        let kv = Kv::open(&path).unwrap();
+        rewrite_keys(&kv, 0);
+        rewrite_keys(&kv, 1);
+        let before = kv.lock_state().free;
         let saved_fd = vassourate_writes(&kv, &path);
         let mut tx = kv.begin();
         tx.insert(b"key00000", b"new", UpdateMode::Upsert).unwrap();
 
         assert!(matches!(tx.commit(), Err(Error::Io(_))));
 
-        assert_eq!(kv.free, before);
+        assert_eq!(kv.lock_state().free, before);
 
         unvassourate_writes(&kv, saved_fd);
     }
@@ -593,48 +628,52 @@ mod tests {
     #[test]
     fn commit_should_not_persist_failed_value() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
         let saved_fd = vassourate_writes(&kv, &path);
         let mut tx = kv.begin();
         tx.insert(b"b", b"2", UpdateMode::Upsert).unwrap();
         assert!(matches!(tx.commit(), Err(Error::Io(_))));
         unvassourate_writes(&kv, saved_fd);
-        commit_insert(&mut kv, b"c", b"3");
+        commit_insert(&kv, b"c", b"3");
         drop(kv);
 
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
 
-        assert_kv_get(&mut kv, "a", "1");
+        assert_kv_get(&kv, "a", "1");
         assert_eq!(kv.begin().get(b"b").unwrap(), None);
-        assert_kv_get(&mut kv, "c", "3");
+        assert_kv_get(&kv, "c", "3");
     }
 
     #[test]
     fn commit_should_work_after_failure_clears() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
         let saved_fd = vassourate_writes(&kv, &path);
         let mut tx = kv.begin();
         tx.insert(b"a", b"2", UpdateMode::Upsert).unwrap();
         assert!(matches!(tx.commit(), Err(Error::Io(_))));
         unvassourate_writes(&kv, saved_fd);
 
-        commit_insert(&mut kv, b"a", b"2");
+        commit_insert(&kv, b"a", b"2");
 
-        assert_kv_get(&mut kv, "a", "2");
+        assert_kv_get(&kv, "a", "2");
     }
 
     #[test]
     fn commit_should_write_meta_page() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
         let mut meta = [0; META_SIZE];
 
-        commit_insert(&mut kv, b"a", b"1");
+        commit_insert(&kv, b"a", b"1");
 
-        kv.pager.file().read_exact_at(&mut meta, 0).unwrap();
+        kv.lock_state()
+            .pager
+            .file()
+            .read_exact_at(&mut meta, 0)
+            .unwrap();
         let fields: Vec<u64> = meta
             .as_chunks()
             .0
@@ -644,21 +683,21 @@ mod tests {
 
         assert_eq!(&meta[..8], b"SandroDB");
         assert_eq!(fields[1], FORMAT_VERSION);
-        assert_eq!(fields[2], kv.tree.root().raw());
-        assert_eq!(fields[3], kv.pager.flushed());
+        assert_eq!(fields[2], kv.lock_state().tree.root().raw());
+        assert_eq!(fields[3], kv.lock_state().pager.flushed());
 
-        for (position, field) in kv.free.to_disk().into_iter().enumerate() {
+        for (position, field) in kv.lock_state().free.to_disk().into_iter().enumerate() {
             assert_eq!(fields[4 + position], field);
         }
 
-        assert_eq!(fields[8], kv.version);
+        assert_eq!(fields[8], kv.lock_state().version);
     }
 
     #[test]
     fn commit_should_copy_each_page_once_per_transaction() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        let flushed_before = kv.pager.flushed();
+        let kv = Kv::open(&path).unwrap();
+        let flushed_before = kv.lock_state().pager.flushed();
         let mut tx = kv.begin();
 
         for key_number in 0..100 {
@@ -672,52 +711,94 @@ mod tests {
 
         tx.commit().unwrap();
 
-        assert_eq!(kv.pager.flushed() - flushed_before, 1);
+        assert_eq!(kv.lock_state().pager.flushed() - flushed_before, 1);
     }
 
     #[test]
     fn commit_should_increment_version() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
 
-        commit_insert(&mut kv, b"a", b"1");
+        commit_insert(&kv, b"a", b"1");
 
-        assert_eq!(kv.version, 1);
+        assert_eq!(kv.lock_state().version, 1);
     }
 
     #[test]
     fn commit_should_persist_version() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
-        commit_insert(&mut kv, b"b", b"2");
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
+        commit_insert(&kv, b"b", b"2");
         drop(kv);
 
         let kv = Kv::open(&path).unwrap();
 
-        assert_eq!(kv.version, 2);
+        assert_eq!(kv.lock_state().version, 2);
+    }
+
+    #[test]
+    fn commit_should_apply_writes_of_concurrent_transactions() {
+        let path = temp_path();
+        let kv = Kv::open(&path).unwrap();
+        let mut first_tx = kv.begin();
+        let mut second_tx = kv.begin();
+        first_tx.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
+        second_tx.insert(b"b", b"2", UpdateMode::Upsert).unwrap();
+
+        first_tx.commit().unwrap();
+        second_tx.commit().unwrap();
+
+        assert_kv_get(&kv, "a", "1");
+        assert_kv_get(&kv, "b", "2");
+    }
+
+    #[test]
+    fn commit_should_apply_writes_from_threads() {
+        let path = temp_path();
+        let kv = Kv::open(&path).unwrap();
+
+        std::thread::scope(|scope| {
+            for thread_number in 0..THREADS {
+                let kv = &kv;
+
+                scope.spawn(move || {
+                    for key_number in 0..KEYS_PER_THREAD {
+                        let key = format!("t{thread_number}-k{key_number:03}");
+
+                        commit_insert(kv, key.as_bytes(), b"1");
+                    }
+                });
+            }
+        });
+
+        for thread_number in 0..THREADS {
+            for key_number in 0..KEYS_PER_THREAD {
+                assert_kv_get(&kv, &format!("t{thread_number}-k{key_number:03}"), "1");
+            }
+        }
     }
 
     #[test]
     fn commit_should_persist_inserted_values() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
         let mut tx = kv.begin();
         tx.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
         tx.insert(b"b", b"2", UpdateMode::Upsert).unwrap();
         tx.commit().unwrap();
         drop(kv);
 
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
 
-        assert_kv_get(&mut kv, "a", "1");
-        assert_kv_get(&mut kv, "b", "2");
+        assert_kv_get(&kv, "a", "1");
+        assert_kv_get(&kv, "b", "2");
     }
 
     #[test]
     fn commit_should_persist_many_keys() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
         let mut tx = kv.begin();
 
         for key_number in 0..MANY {
@@ -732,11 +813,11 @@ mod tests {
         tx.commit().unwrap();
         drop(kv);
 
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
 
         for key_number in 0..MANY {
             assert_kv_get(
-                &mut kv,
+                &kv,
                 &format!("key{key_number:05}"),
                 &format!("val{key_number:05}"),
             );
@@ -746,7 +827,7 @@ mod tests {
     #[test]
     fn commit_should_skip_removal_of_key_inserted_in_same_transaction() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
         let mut tx = kv.begin();
         tx.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
         tx.remove(b"a").unwrap();
@@ -759,25 +840,9 @@ mod tests {
     #[test]
     fn commit_should_persist_removal() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
-        commit_insert(&mut kv, b"b", b"2");
-        let mut tx = kv.begin();
-        tx.remove(b"a").unwrap();
-        tx.commit().unwrap();
-        drop(kv);
-
-        let mut kv = Kv::open(&path).unwrap();
-
-        assert_eq!(kv.begin().get(b"a").unwrap(), None);
-        assert_kv_get(&mut kv, "b", "2");
-    }
-
-    #[test]
-    fn commit_should_leave_empty_database_when_all_keys_removed() {
-        let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
+        commit_insert(&kv, b"b", b"2");
         let mut tx = kv.begin();
         tx.remove(b"a").unwrap();
         tx.commit().unwrap();
@@ -785,19 +850,37 @@ mod tests {
 
         let kv = Kv::open(&path).unwrap();
 
-        assert_tree_empty(&kv.tree, &kv.pager);
+        assert_eq!(kv.begin().get(b"a").unwrap(), None);
+        assert_kv_get(&kv, "b", "2");
+    }
+
+    #[test]
+    fn commit_should_leave_empty_database_when_all_keys_removed() {
+        let path = temp_path();
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
+        let mut tx = kv.begin();
+        tx.remove(b"a").unwrap();
+        tx.commit().unwrap();
+        drop(kv);
+
+        let kv = Kv::open(&path).unwrap();
+
+        let state = kv.lock_state();
+
+        assert_tree_empty(&state.tree, &state.pager);
     }
 
     #[test]
     fn commit_should_reuse_pages() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        rewrite_keys(&mut kv, 0);
-        rewrite_keys(&mut kv, 1);
+        let kv = Kv::open(&path).unwrap();
+        rewrite_keys(&kv, 0);
+        rewrite_keys(&kv, 1);
         let size = read_file_size(&kv);
 
         for round in 2..ROUNDS {
-            rewrite_keys(&mut kv, round);
+            rewrite_keys(&kv, round);
         }
 
         assert_eq!(read_file_size(&kv), size);
@@ -806,29 +889,32 @@ mod tests {
     #[test]
     fn commit_should_persist_reused_pages() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
 
         for round in 0..ROUNDS {
-            rewrite_keys(&mut kv, round);
+            rewrite_keys(&kv, round);
         }
 
         drop(kv);
 
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
 
-        assert_keys_from_round(&mut kv, ROUNDS - 1);
+        assert_keys_from_round(&kv, ROUNDS - 1);
     }
 
     #[test]
     fn commit_should_keep_pages_of_older_snapshot() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        rewrite_keys(&mut kv, 0);
-        rewrite_keys(&mut kv, 1);
+        let kv = Kv::open(&path).unwrap();
+        rewrite_keys(&kv, 0);
+        rewrite_keys(&kv, 1);
         let size = read_file_size(&kv);
 
-        kv.add_ongoing_version(kv.version);
-        rewrite_keys(&mut kv, 2);
+        let mut state = kv.lock_state();
+        let version = state.version;
+        state.add_ongoing_version(version);
+        drop(state);
+        rewrite_keys(&kv, 2);
 
         assert!(read_file_size(&kv) > size);
     }
@@ -836,15 +922,15 @@ mod tests {
     #[test]
     fn commit_should_reuse_pages_after_reopen() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        rewrite_keys(&mut kv, 0);
-        rewrite_keys(&mut kv, 1);
+        let kv = Kv::open(&path).unwrap();
+        rewrite_keys(&kv, 0);
+        rewrite_keys(&kv, 1);
         drop(kv);
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
         let size = read_file_size(&kv);
 
         for round in 2..ROUNDS {
-            rewrite_keys(&mut kv, round);
+            rewrite_keys(&kv, round);
         }
 
         assert_eq!(read_file_size(&kv), size);
@@ -853,7 +939,7 @@ mod tests {
     #[test]
     fn drop_should_discard_inserts() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
         let mut tx = kv.begin();
         tx.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
 
@@ -865,24 +951,24 @@ mod tests {
     #[test]
     fn drop_should_forget_transaction_version() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
         let tx = kv.begin();
 
         drop(tx);
 
-        assert_eq!(kv.find_oldest_version(), None);
+        assert_eq!(kv.lock_state().find_oldest_version(), None);
     }
 
     #[test]
     fn get_should_fail_on_corrupt_page() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
-        let root = kv.tree.root();
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
+        let root = kv.lock_state().tree.root();
         drop(kv);
         corrupt_page(&path, root);
 
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
 
         assert!(matches!(kv.begin().get(b"a"), Err(Error::Corrupt)));
     }
@@ -890,7 +976,7 @@ mod tests {
     #[test]
     fn get_should_fail_after_failed_operation() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
         let mut tx = kv.begin();
         tx.insert(b"", b"1", UpdateMode::Upsert).unwrap_err();
 
@@ -900,8 +986,8 @@ mod tests {
     #[test]
     fn get_should_hide_key_removed_in_same_transaction() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
         let mut tx = kv.begin();
 
         tx.remove(b"a").unwrap();
@@ -910,9 +996,39 @@ mod tests {
     }
 
     #[test]
+    fn get_should_hide_value_committed_after_begin() {
+        let path = temp_path();
+        let kv = Kv::open(&path).unwrap();
+        let tx = kv.begin();
+
+        commit_insert(&kv, b"a", b"1");
+
+        assert_eq!(tx.get(b"a").unwrap(), None);
+    }
+
+    #[test]
+    fn get_should_read_snapshot_after_later_commits_free_its_pages() {
+        let path = temp_path();
+        let kv = Kv::open(&path).unwrap();
+        rewrite_keys(&kv, 0);
+        let tx = kv.begin();
+
+        for round in 1..ROUNDS {
+            rewrite_keys(&kv, round);
+        }
+
+        for key_number in 0..REWRITE_KEYS {
+            let key = format!("key{key_number:05}");
+            let val = format!("r0-{key_number:05}");
+
+            assert_eq!(tx.get(key.as_bytes()).unwrap(), Some(val.as_bytes()));
+        }
+    }
+
+    #[test]
     fn get_should_return_value_inserted_in_same_transaction() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
         let mut tx = kv.begin();
 
         tx.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
@@ -921,13 +1037,26 @@ mod tests {
     }
 
     #[test]
+    fn seek_should_hide_key_committed_after_begin() {
+        let path = temp_path();
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
+        let tx = kv.begin();
+
+        commit_insert(&kv, b"b", b"2");
+
+        let cursor = tx.seek(b"a", Comparison::GreaterEqual).unwrap();
+        assert_eq!(collect_keys(cursor), ["a"]);
+    }
+
+    #[test]
     fn seek_should_find_next_key_after_reopen() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
-        commit_insert(&mut kv, b"c", b"3");
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
+        commit_insert(&kv, b"c", b"3");
         drop(kv);
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
         let tx = kv.begin();
 
         let mut cursor = tx.seek(b"b", Comparison::GreaterEqual).unwrap();
@@ -941,8 +1070,8 @@ mod tests {
     #[test]
     fn seek_should_find_nothing_past_last_key() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
         let mut tx = kv.begin();
         tx.insert(b"b", b"2", UpdateMode::Upsert).unwrap();
 
@@ -954,9 +1083,9 @@ mod tests {
     #[test]
     fn seek_should_find_pending_key() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
-        commit_insert(&mut kv, b"c", b"3");
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
+        commit_insert(&kv, b"c", b"3");
         let mut tx = kv.begin();
         tx.insert(b"b", b"2", UpdateMode::Upsert).unwrap();
 
@@ -971,9 +1100,9 @@ mod tests {
     #[test]
     fn seek_should_skip_removed_key() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
-        commit_insert(&mut kv, b"b", b"2");
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
+        commit_insert(&kv, b"b", b"2");
         let mut tx = kv.begin();
         tx.remove(b"a").unwrap();
 
@@ -988,8 +1117,8 @@ mod tests {
     #[test]
     fn seek_should_return_pending_value_over_snapshot_value() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
         let mut tx = kv.begin();
         tx.insert(b"a", b"2", UpdateMode::Upsert).unwrap();
 
@@ -1004,7 +1133,7 @@ mod tests {
     #[test]
     fn next_should_merge_pending_writes_ascending() {
         let path = temp_path();
-        let mut kv = open_kv_with_committed_keys(&path);
+        let kv = open_kv_with_committed_keys(&path);
         let mut tx = kv.begin();
         write_pending_keys(&mut tx);
 
@@ -1016,7 +1145,7 @@ mod tests {
     #[test]
     fn next_should_merge_pending_writes_descending() {
         let path = temp_path();
-        let mut kv = open_kv_with_committed_keys(&path);
+        let kv = open_kv_with_committed_keys(&path);
         let mut tx = kv.begin();
         write_pending_keys(&mut tx);
 
@@ -1028,8 +1157,8 @@ mod tests {
     #[test]
     fn insert_should_skip_existing_key_in_insert_only_mode() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
         let mut tx = kv.begin();
 
         let outcome = tx.insert(b"a", b"2", UpdateMode::InsertOnly).unwrap();
@@ -1041,7 +1170,7 @@ mod tests {
     #[test]
     fn insert_should_skip_missing_key_in_update_only_mode() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
         let mut tx = kv.begin();
 
         let outcome = tx.insert(b"a", b"1", UpdateMode::UpdateOnly).unwrap();
@@ -1053,7 +1182,7 @@ mod tests {
     #[test]
     fn insert_should_reject_invalid_val() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
         let mut tx = kv.begin();
 
         assert!(matches!(
@@ -1065,8 +1194,8 @@ mod tests {
     #[test]
     fn insert_should_return_old_value_from_snapshot() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
         let mut tx = kv.begin();
 
         let outcome = tx.insert(b"a", b"2", UpdateMode::Upsert).unwrap();
@@ -1077,7 +1206,7 @@ mod tests {
     #[test]
     fn insert_should_return_old_value_from_pending_writes() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
         let mut tx = kv.begin();
         tx.insert(b"a", b"1", UpdateMode::Upsert).unwrap();
 
@@ -1089,7 +1218,7 @@ mod tests {
     #[test]
     fn insert_should_reject_invalid_key() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
         let mut tx = kv.begin();
 
         assert!(matches!(
@@ -1101,7 +1230,7 @@ mod tests {
     #[test]
     fn insert_should_fail_after_failed_operation() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
         let mut tx = kv.begin();
         tx.insert(b"", b"1", UpdateMode::Upsert).unwrap_err();
 
@@ -1143,14 +1272,16 @@ mod tests {
 
         let kv = Kv::open(&path).unwrap();
 
-        assert_tree_empty(&kv.tree, &kv.pager);
+        let state = kv.lock_state();
+
+        assert_tree_empty(&state.tree, &state.pager);
     }
 
     #[test]
     fn remove_should_skip_missing_key() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
         let mut tx = kv.begin();
 
         let outcome = tx.remove(b"z").unwrap();
@@ -1162,8 +1293,8 @@ mod tests {
     #[test]
     fn remove_should_skip_key_removed_in_same_transaction() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
         let mut tx = kv.begin();
         tx.remove(b"a").unwrap();
 
@@ -1175,8 +1306,8 @@ mod tests {
     #[test]
     fn remove_should_return_old_value() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
-        commit_insert(&mut kv, b"a", b"1");
+        let kv = Kv::open(&path).unwrap();
+        commit_insert(&kv, b"a", b"1");
         let mut tx = kv.begin();
 
         let outcome = tx.remove(b"a").unwrap();
@@ -1187,7 +1318,7 @@ mod tests {
     #[test]
     fn remove_should_reject_invalid_key() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
         let mut tx = kv.begin();
 
         assert!(matches!(tx.remove(b""), Err(Error::KeyInvalid)));
@@ -1196,7 +1327,7 @@ mod tests {
     #[test]
     fn remove_should_fail_after_failed_operation() {
         let path = temp_path();
-        let mut kv = Kv::open(&path).unwrap();
+        let kv = Kv::open(&path).unwrap();
         let mut tx = kv.begin();
         tx.remove(b"").unwrap_err();
 
@@ -1235,7 +1366,7 @@ mod tests {
             .unwrap();
     }
 
-    fn commit_insert(kv: &mut Kv, key: &[u8], val: &[u8]) {
+    fn commit_insert(kv: &Kv, key: &[u8], val: &[u8]) {
         let mut tx = kv.begin();
 
         tx.insert(key, val, UpdateMode::Upsert).unwrap();
@@ -1243,11 +1374,11 @@ mod tests {
     }
 
     fn open_kv_with_committed_keys(path: &Path) -> Kv {
-        let mut kv = Kv::open(path).unwrap();
+        let kv = Kv::open(path).unwrap();
 
-        commit_insert(&mut kv, b"a", b"1");
-        commit_insert(&mut kv, b"c", b"3");
-        commit_insert(&mut kv, b"e", b"5");
+        commit_insert(&kv, b"a", b"1");
+        commit_insert(&kv, b"c", b"3");
+        commit_insert(&kv, b"e", b"5");
         kv
     }
 
@@ -1263,7 +1394,7 @@ mod tests {
             .collect()
     }
 
-    fn assert_kv_get(kv: &mut Kv, key: &str, val: &str) {
+    fn assert_kv_get(kv: &Kv, key: &str, val: &str) {
         assert_eq!(
             kv.begin().get(key.as_bytes()).unwrap(),
             Some(val.as_bytes())
@@ -1271,7 +1402,7 @@ mod tests {
     }
 
     fn vassourate_writes(kv: &Kv, path: &Path) -> RawFd {
-        let fd = kv.pager.file().as_raw_fd();
+        let fd = kv.lock_state().pager.file().as_raw_fd();
         let read_only = File::open(path).unwrap();
 
         // SAFETY: dup and dup2 only touch descriptors this test owns.
@@ -1285,7 +1416,7 @@ mod tests {
     }
 
     fn unvassourate_writes(kv: &Kv, saved_fd: RawFd) {
-        let fd = kv.pager.file().as_raw_fd();
+        let fd = kv.lock_state().pager.file().as_raw_fd();
 
         // SAFETY: saved_fd came from vassourate_writes and is closed only here.
         unsafe {
@@ -1294,7 +1425,7 @@ mod tests {
         }
     }
 
-    fn rewrite_keys(kv: &mut Kv, round: usize) {
+    fn rewrite_keys(kv: &Kv, round: usize) {
         for key_number in 0..REWRITE_KEYS {
             commit_insert(
                 kv,
@@ -1304,7 +1435,7 @@ mod tests {
         }
     }
 
-    fn assert_keys_from_round(kv: &mut Kv, round: usize) {
+    fn assert_keys_from_round(kv: &Kv, round: usize) {
         for key_number in 0..REWRITE_KEYS {
             assert_kv_get(
                 kv,
@@ -1315,6 +1446,6 @@ mod tests {
     }
 
     fn read_file_size(kv: &Kv) -> u64 {
-        kv.pager.file().metadata().unwrap().len()
+        kv.lock_state().pager.file().metadata().unwrap().len()
     }
 }

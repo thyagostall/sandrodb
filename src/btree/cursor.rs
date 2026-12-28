@@ -1,7 +1,7 @@
 use super::{BTree, MAX_HEIGHT, find_less_equal, key_is_valid, read};
 use crate::error::{Error, Result};
 use crate::node::{Node, NodeType};
-use crate::pager::Pager;
+use crate::pager::PageReader;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Comparison {
@@ -11,14 +11,14 @@ pub enum Comparison {
     GreaterEqual,
 }
 
-pub struct BTreeCursor<'p, P: Pager> {
+pub struct BTreeCursor<'p, P: PageReader> {
     pager: &'p P,
     path: Vec<Node<&'p [u8]>>,
     positions: Vec<usize>,
 }
 
 impl BTree {
-    pub fn seek<'p, P: Pager>(
+    pub fn seek<'p, P: PageReader>(
         &self,
         pager: &'p P,
         key: &[u8],
@@ -54,7 +54,7 @@ impl BTree {
     }
 }
 
-impl<'p, P: Pager> BTreeCursor<'p, P> {
+impl<'p, P: PageReader> BTreeCursor<'p, P> {
     pub fn current(&self) -> Option<(&'p [u8], &'p [u8])> {
         let leaf = self.leaf();
         let position = self.leaf_position();

@@ -4,12 +4,12 @@ use std::ops::Bound;
 
 use crate::btree::{BTree, BTreeCursor, Comparison};
 use crate::error::Result;
-use crate::pager::file::FilePager;
+use crate::pager::file::SnapshotPager;
 
 type PendingEntries<'a> = Box<dyn Iterator<Item = (&'a Vec<u8>, &'a Option<Vec<u8>>)> + 'a>;
 
 pub struct CombinedCursor<'a> {
-    snapshot_cursor: BTreeCursor<'a, FilePager>,
+    snapshot_cursor: BTreeCursor<'a, SnapshotPager>,
     pending_entries: Peekable<PendingEntries<'a>>,
     step: Step,
 }
@@ -23,7 +23,7 @@ enum Step {
 impl<'a> CombinedCursor<'a> {
     pub fn seek(
         snapshot_root: &BTree,
-        pager: &'a FilePager,
+        pager: &'a SnapshotPager,
         pending_writes: &'a BTreeMap<Vec<u8>, Option<Vec<u8>>>,
         key: &[u8],
         comparison: Comparison,

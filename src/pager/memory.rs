@@ -1,4 +1,4 @@
-use super::{PageId, Pager};
+use super::{PageId, PageReader, Pager};
 use crate::error::{Error, Result};
 use crate::node::Page;
 
@@ -29,14 +29,16 @@ impl Default for MemoryPager {
     }
 }
 
-impl Pager for MemoryPager {
+impl PageReader for MemoryPager {
     fn get(&self, id: PageId) -> Result<&Page> {
         self.pages
             .get(id.raw() as usize)
             .and_then(Option::as_deref)
             .ok_or(Error::Corrupt)
     }
+}
 
+impl Pager for MemoryPager {
     fn store(&mut self, page: &Page) -> Result<PageId> {
         self.pages.push(Some(Box::new(*page)));
         Ok(PageId::new(self.pages.len() as u64 - 1))

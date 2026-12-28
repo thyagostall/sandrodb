@@ -1,6 +1,6 @@
 use crate::error::{Error, Result};
 use crate::node::{ChildRef, HEADER_SIZE, MAX_KEY_SIZE, MAX_VAL_SIZE, Node, NodeType, PAGE_SIZE};
-use crate::pager::{PageId, Pager};
+use crate::pager::{PageId, PageReader, Pager};
 
 mod cursor;
 
@@ -59,7 +59,7 @@ impl BTree {
         })
     }
 
-    pub fn get<'p>(&self, pager: &'p impl Pager, key: &[u8]) -> Result<Option<&'p [u8]>> {
+    pub fn get<'p>(&self, pager: &'p impl PageReader, key: &[u8]) -> Result<Option<&'p [u8]>> {
         if !key_is_valid(key) {
             return Err(Error::KeyInvalid);
         }
@@ -146,7 +146,7 @@ impl BTree {
     }
 }
 
-fn read(pager: &impl Pager, id: PageId) -> Result<Node<&[u8]>> {
+fn read(pager: &impl PageReader, id: PageId) -> Result<Node<&[u8]>> {
     Node::read(pager.get(id)?)
 }
 
