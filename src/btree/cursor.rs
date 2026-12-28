@@ -11,14 +11,14 @@ pub enum Comparison {
     GreaterEqual,
 }
 
-pub struct BTreeCursor<'p, P: PageReader> {
+pub(crate) struct BTreeCursor<'p, P: PageReader> {
     pager: &'p P,
     path: Vec<Node<&'p [u8]>>,
     positions: Vec<usize>,
 }
 
 impl BTree {
-    pub fn seek<'p, P: PageReader>(
+    pub(crate) fn seek<'p, P: PageReader>(
         &self,
         pager: &'p P,
         key: &[u8],

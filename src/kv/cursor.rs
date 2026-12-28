@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::iter::Peekable;
 use std::ops::Bound;
 
+use super::read_set::{KeyRange, ReadSet};
 use crate::btree::{BTree, BTreeCursor, Comparison};
 use crate::error::Result;
 use crate::pager::file::SnapshotPager;
@@ -102,5 +103,70 @@ impl<'a> Iterator for CombinedCursor<'a> {
                 return Some(Ok((pending_key, val)));
             }
         }
+    }
+}
+
+pub struct RecordingCursor<'a> {
+    cursor: CombinedCursor<'a>,
+    read_set: &'a ReadSet,
+
+    seek_key: Vec<u8>,
+    comparison: Comparison,
+
+    last_key: Option<&'a [u8]>,
+    has_reached_end: bool,
+}
+
+impl<'a> RecordingCursor<'a> {
+    pub fn new(
+        cursor: CombinedCursor<'a>,
+        read_set: &'a ReadSet,
+        seek_key: &[u8],
+        comparison: Comparison,
+    ) -> RecordingCursor<'a> {
+        RecordingCursor {
+            cursor,
+            read_set,
+            seek_key: seek_key.to_vec(),
+            comparison,
+            last_key: None,
+            has_reached_end: false,
+        }
+    }
+}
+
+impl<'a> Iterator for RecordingCursor<'a> {
+    type Item = Result<(&'a [u8], &'a [u8])>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let entry = self.cursor.next();
+
+        match entry {
+            Some(Ok((key, _))) => self.last_key = Some(key),
+            None => self.has_reached_end = true,
+            Some(Err(_)) => {}
+        }
+
+        entry
+    }
+}
+
+impl Drop for RecordingCursor<'_> {
+    fn drop(&mut self) {
+        let last_read_bound = match (self.has_reached_end, self.last_key) {
+            (true, _) => Bound::Unbounded,
+            (false, Some(last_key)) => Bound::Included(last_key.to_vec()),
+            (false, None) => return,
+        };
+        let seek_bound = Bound::Included(std::mem::take(&mut self.seek_key));
+
+        let range = match self.comparison {
+            Comparison::Greater | Comparison::GreaterEqual => {
+                KeyRange::new(seek_bound, last_read_bound)
+            }
+            Comparison::Less | Comparison::LessEqual => KeyRange::new(last_read_bound, seek_bound),
+        };
+
+        self.read_set.record(range);
     }
 }

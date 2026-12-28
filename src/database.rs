@@ -3,7 +3,7 @@ use std::path::Path;
 
 use crate::btree::{Comparison, InsertOutcome, RemoveOutcome, UpdateMode};
 use crate::error::{Error, Result};
-use crate::kv::{CombinedCursor, Kv, KvTransaction};
+use crate::kv::{Kv, KvTransaction, RecordingCursor};
 use crate::table::{Column, IndexId, Infinity, Record, TableDef, Value, ValueType};
 
 const META_PREFIX: u32 = 1;
@@ -28,7 +28,7 @@ pub enum Direction {
 
 pub struct Scanner<'a> {
     kv_transaction: &'a KvTransaction<'a>,
-    cursor: CombinedCursor<'a>,
+    cursor: RecordingCursor<'a>,
     table_def: TableDef,
     index: IndexId,
     direction: Direction,
@@ -536,6 +536,25 @@ mod tests {
             tx.get("users", &build_user_primary_key(&name)).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn commit_should_fail_when_concurrent_commit_updates_read_row() {
+        let path = temp_path();
+        let db = open_database_with_users(&path);
+        let mut setup_tx = db.begin();
+        setup_tx.insert("users", build_user_row("ana", 30)).unwrap();
+        setup_tx.commit().unwrap();
+
+        let mut reader = db.begin();
+        let mut writer = db.begin();
+        reader.get("users", &build_user_primary_key("ana")).unwrap();
+        reader.insert("users", build_user_row("bob", 31)).unwrap();
+
+        writer.update("users", build_user_row("ana", 40)).unwrap();
+        writer.commit().unwrap();
+
+        assert!(matches!(reader.commit(), Err(Error::Conflict)));
     }
 
     #[test]

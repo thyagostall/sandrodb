@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -15,8 +15,11 @@ use crate::pager::recycle::RecyclePager;
 use crate::pager::{PageId, byte_size};
 
 mod cursor;
+mod read_set;
 
-pub use cursor::CombinedCursor;
+use cursor::CombinedCursor;
+pub use cursor::RecordingCursor;
+use read_set::{KeyRange, ReadSet};
 
 pub const MAGIC: &[u8; 8] = b"SandroDB";
 pub const FORMAT_VERSION: u64 = 3;
@@ -33,7 +36,13 @@ struct KvState {
     allocated: HashSet<PageId>,
     version: u64,
     ongoing_versions: BTreeMap<u64, usize>,
+    history: Vec<CommittedTransaction>,
     failed: bool,
+}
+
+struct CommittedTransaction {
+    version: u64,
+    written_keys: BTreeSet<Vec<u8>>,
 }
 
 pub struct KvTransaction<'a> {
@@ -42,6 +51,7 @@ pub struct KvTransaction<'a> {
     snapshot_pages: SnapshotPager,
     snapshot_version: u64,
     pending_writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    read_set: ReadSet,
     state: TransactionState,
 }
 
@@ -94,6 +104,7 @@ impl Kv {
             allocated,
             version: meta_on_disk.map_or(0, |meta| meta.version),
             ongoing_versions: BTreeMap::new(),
+            history: Vec::new(),
             failed: false,
         };
 
@@ -118,6 +129,7 @@ impl Kv {
             snapshot_pages: state.pager.capture_snapshot(),
             snapshot_version: version,
             pending_writes: BTreeMap::new(),
+            read_set: ReadSet::default(),
             state: TransactionState::Open,
         }
     }
@@ -157,6 +169,23 @@ impl KvState {
 
     fn find_oldest_version(&self) -> Option<u64> {
         self.ongoing_versions.keys().next().copied()
+    }
+
+    fn detect_conflict(&self, snapshot_version: u64, read_set: &ReadSet) -> bool {
+        self.history
+            .iter()
+            .rev()
+            .take_while(|committed| committed.version > snapshot_version)
+            .any(|committed| read_set.overlaps(&committed.written_keys))
+    }
+
+    fn trim_history(&mut self) {
+        match self.find_oldest_version() {
+            Some(oldest_version) => self
+                .history
+                .retain(|committed| committed.version > oldest_version),
+            None => self.history.clear(),
+        }
     }
 
     fn write_changes(&mut self, before: Meta) -> io::Result<()> {
@@ -223,6 +252,7 @@ impl KvState {
 impl KvTransaction<'_> {
     pub fn get(&self, key: &[u8]) -> Result<Option<&[u8]>> {
         self.reject_aborted()?;
+        self.read_set.record(KeyRange::from_key(key));
 
         match self.pending_writes.get(key) {
             Some(pending_val) => Ok(pending_val.as_deref()),
@@ -230,16 +260,23 @@ impl KvTransaction<'_> {
         }
     }
 
-    pub fn seek(&self, key: &[u8], comparison: Comparison) -> Result<CombinedCursor<'_>> {
+    pub fn seek(&self, key: &[u8], comparison: Comparison) -> Result<RecordingCursor<'_>> {
         self.reject_aborted()?;
 
-        CombinedCursor::seek(
+        let cursor = CombinedCursor::seek(
             &self.snapshot_root,
             &self.snapshot_pages,
             &self.pending_writes,
             key,
             comparison,
-        )
+        )?;
+
+        Ok(RecordingCursor::new(
+            cursor,
+            &self.read_set,
+            key,
+            comparison,
+        ))
     }
 
     pub fn insert(&mut self, key: &[u8], val: &[u8], mode: UpdateMode) -> Result<InsertOutcome> {
@@ -266,7 +303,7 @@ impl KvTransaction<'_> {
         outcome
     }
 
-    pub fn commit(self) -> Result<()> {
+    pub fn commit(mut self) -> Result<()> {
         self.reject_aborted()?;
 
         if self.pending_writes.is_empty() {
@@ -274,6 +311,11 @@ impl KvTransaction<'_> {
         }
 
         let mut state = self.kv.lock_state();
+
+        if state.detect_conflict(self.snapshot_version, &self.read_set) {
+            return Err(Error::Conflict);
+        }
+
         let before = state.capture_meta();
         let oldest_version = state.find_oldest_version().unwrap_or(state.version);
         let commit_version = state.version + 1;
@@ -293,6 +335,12 @@ impl KvTransaction<'_> {
             return Err(error.into());
         }
 
+        state.history.push(CommittedTransaction {
+            version: commit_version,
+            written_keys: std::mem::take(&mut self.pending_writes)
+                .into_keys()
+                .collect(),
+        });
         Ok(())
     }
 
@@ -346,9 +394,10 @@ impl KvTransaction<'_> {
 
 impl Drop for KvTransaction<'_> {
     fn drop(&mut self) {
-        self.kv
-            .lock_state()
-            .remove_ongoing_version(self.snapshot_version);
+        let mut state = self.kv.lock_state();
+
+        state.remove_ongoing_version(self.snapshot_version);
+        state.trim_history();
     }
 }
 
@@ -780,6 +829,133 @@ mod tests {
     }
 
     #[test]
+    fn commit_should_skip_conflict_check_when_nothing_changes() {
+        let path = temp_path();
+        let kv = open_kv_with_committed_keys(&path);
+        let tx = kv.begin();
+        tx.get(b"a").unwrap();
+
+        commit_insert(&kv, b"a", b"2");
+
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn commit_should_succeed_when_read_key_changed_before_begin() {
+        let path = temp_path();
+        let kv = open_kv_with_committed_keys(&path);
+        let _older_tx = kv.begin();
+        commit_insert(&kv, b"a", b"2");
+        let mut tx = kv.begin();
+        tx.get(b"a").unwrap();
+        tx.insert(b"total", b"1", UpdateMode::Upsert).unwrap();
+
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn commit_should_succeed_when_concurrent_commit_changes_unread_key() {
+        let path = temp_path();
+        let kv = open_kv_with_committed_keys(&path);
+        let mut tx = kv.begin();
+        tx.get(b"a").unwrap();
+        tx.insert(b"total", b"1", UpdateMode::Upsert).unwrap();
+
+        commit_insert(&kv, b"c", b"2");
+
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn commit_should_fail_when_concurrent_commit_changes_read_key() {
+        let path = temp_path();
+        let kv = open_kv_with_committed_keys(&path);
+        let mut tx = kv.begin();
+        tx.get(b"a").unwrap();
+        tx.insert(b"total", b"1", UpdateMode::Upsert).unwrap();
+
+        commit_insert(&kv, b"a", b"2");
+
+        assert!(matches!(tx.commit(), Err(Error::Conflict)));
+        assert_kv_get(&kv, "a", "2");
+        assert_eq!(kv.begin().get(b"total").unwrap(), None);
+    }
+
+    #[test]
+    fn commit_should_fail_on_write_skew() {
+        let path = temp_path();
+        let kv = open_kv_with_committed_keys(&path);
+        let mut first_tx = kv.begin();
+        let mut second_tx = kv.begin();
+        first_tx.get(b"a").unwrap();
+        first_tx.get(b"c").unwrap();
+        second_tx.get(b"a").unwrap();
+        second_tx.get(b"c").unwrap();
+        first_tx.insert(b"a", b"0", UpdateMode::Upsert).unwrap();
+        second_tx.insert(b"c", b"0", UpdateMode::Upsert).unwrap();
+
+        first_tx.commit().unwrap();
+
+        assert!(matches!(second_tx.commit(), Err(Error::Conflict)));
+    }
+
+    #[test]
+    fn commit_should_succeed_when_concurrent_commit_inserts_past_last_scanned_key() {
+        let path = temp_path();
+        let kv = open_kv_with_committed_keys(&path);
+        let mut tx = kv.begin();
+        let cursor = tx.seek(b"a", Comparison::GreaterEqual).unwrap();
+        assert_eq!(collect_keys(cursor.take(2)), ["a", "c"]);
+        tx.insert(b"total", b"2", UpdateMode::Upsert).unwrap();
+
+        commit_insert(&kv, b"d", b"2");
+
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn commit_should_fail_when_concurrent_commit_inserts_inside_scanned_range() {
+        let path = temp_path();
+        let kv = open_kv_with_committed_keys(&path);
+        let mut tx = kv.begin();
+        let cursor = tx.seek(b"a", Comparison::GreaterEqual).unwrap();
+        assert_eq!(collect_keys(cursor.take(2)), ["a", "c"]);
+        tx.insert(b"total", b"2", UpdateMode::Upsert).unwrap();
+
+        commit_insert(&kv, b"b", b"2");
+
+        assert!(matches!(tx.commit(), Err(Error::Conflict)));
+    }
+
+    #[test]
+    fn commit_should_fail_when_concurrent_commit_inserts_inside_descending_scan() {
+        let path = temp_path();
+        let kv = open_kv_with_committed_keys(&path);
+        let mut tx = kv.begin();
+        let cursor = tx.seek(b"c", Comparison::LessEqual).unwrap();
+        assert_eq!(collect_keys(cursor.take(2)), ["c", "a"]);
+        tx.insert(b"total", b"2", UpdateMode::Upsert).unwrap();
+
+        commit_insert(&kv, b"b", b"2");
+
+        assert!(matches!(tx.commit(), Err(Error::Conflict)));
+    }
+
+    #[test]
+    fn commit_should_fail_when_concurrent_commit_inserts_after_scan_reached_end() {
+        let path = temp_path();
+        let kv = open_kv_with_committed_keys(&path);
+        let mut tx = kv.begin();
+        let cursor = tx.seek(b"x", Comparison::GreaterEqual).unwrap();
+        assert!(collect_keys(cursor).is_empty());
+        tx.insert(b"total", b"0", UpdateMode::Upsert).unwrap();
+
+        commit_insert(&kv, b"z", b"2");
+
+        assert!(matches!(tx.commit(), Err(Error::Conflict)));
+    }
+
+    #[test]
     fn commit_should_persist_inserted_values() {
         let path = temp_path();
         let kv = Kv::open(&path).unwrap();
@@ -946,6 +1122,27 @@ mod tests {
         drop(tx);
 
         assert_eq!(kv.begin().get(b"a").unwrap(), None);
+    }
+
+    #[test]
+    fn drop_should_clear_history_when_no_transaction_runs() {
+        let path = temp_path();
+        let kv = Kv::open(&path).unwrap();
+
+        commit_insert(&kv, b"a", b"1");
+
+        assert!(kv.lock_state().history.is_empty());
+    }
+
+    #[test]
+    fn drop_should_keep_history_needed_by_running_transaction() {
+        let path = temp_path();
+        let kv = Kv::open(&path).unwrap();
+        let _running_tx = kv.begin();
+
+        commit_insert(&kv, b"a", b"1");
+
+        assert_eq!(kv.lock_state().history.len(), 1);
     }
 
     #[test]
@@ -1388,7 +1585,7 @@ mod tests {
         tx.insert(b"d", b"4", UpdateMode::Upsert).unwrap();
     }
 
-    fn collect_keys(cursor: CombinedCursor) -> Vec<String> {
+    fn collect_keys<'a>(cursor: impl Iterator<Item = Result<(&'a [u8], &'a [u8])>>) -> Vec<String> {
         cursor
             .map(|entry| String::from_utf8(entry.unwrap().0.to_vec()).unwrap())
             .collect()

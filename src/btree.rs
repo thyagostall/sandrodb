@@ -4,7 +4,8 @@ use crate::pager::{PageId, PageReader, Pager};
 
 mod cursor;
 
-pub use cursor::{BTreeCursor, Comparison};
+pub(crate) use cursor::BTreeCursor;
+pub use cursor::Comparison;
 
 const MAX_HEIGHT: usize = 64;
 
