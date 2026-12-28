@@ -97,8 +97,6 @@ pub struct Scan {
     pub limit: Option<u64>,
 }
 
-/// Rejects `sql_node` if a field outside the listed ones is filled in.
-/// Reading each listed field makes the compiler check that it exists.
 macro_rules! reject_unsupported_fields {
     (@json $serialized_node:expr, $sql_node:expr, $($field:ident),+) => {
         match $serialized_node {
