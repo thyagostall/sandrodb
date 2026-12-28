@@ -44,6 +44,7 @@ pub enum Statement {
     Update(Update),
     Delete(Delete),
     CreateTable(TableDef),
+    CreateIndex(CreateIndex),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +81,12 @@ pub struct Assignment {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Delete {
     pub scan: Scan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateIndex {
+    pub table: String,
+    pub columns: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +170,10 @@ pub fn parse_statement(sql: &str) -> Result<Statement> {
         ast::Statement::Delete(sql_delete) => convert_delete(sql_delete).map(Statement::Delete),
         ast::Statement::CreateTable(sql_create_table) => {
             convert_create_table(sql_create_table).map(Statement::CreateTable)
+        }
+
+        ast::Statement::CreateIndex(sql_create_index) => {
+            convert_create_index(sql_create_index).map(Statement::CreateIndex)
         }
 
         _ => Err(Error::UnsupportedSql(sql_statement.to_string())),
@@ -487,11 +498,32 @@ fn convert_primary_key_constraint(sql_constraint: &ast::TableConstraint) -> Resu
     sql_primary_key
         .columns
         .iter()
-        .map(convert_primary_key_column)
+        .map(convert_index_column)
         .collect()
 }
 
-fn convert_primary_key_column(sql_index_column: &ast::IndexColumn) -> Result<String> {
+fn convert_create_index(sql_create_index: &ast::CreateIndex) -> Result<CreateIndex> {
+    reject_unsupported_fields!(
+        sql_create_index,
+        ast::CreateIndex {
+            table_name,
+            columns
+        }
+    )?;
+
+    let columns = sql_create_index
+        .columns
+        .iter()
+        .map(convert_index_column)
+        .collect::<Result<_>>()?;
+
+    Ok(CreateIndex {
+        table: convert_object_name(&sql_create_index.table_name)?,
+        columns,
+    })
+}
+
+fn convert_index_column(sql_index_column: &ast::IndexColumn) -> Result<String> {
     reject_unsupported_fields!(sql_index_column, ast::IndexColumn { column })?;
     reject_unsupported_fields!(&sql_index_column.column, ast::OrderByExpr { expr })?;
 
@@ -1339,6 +1371,60 @@ mod tests {
         assert_eq!(table_def, expected);
     }
 
+    #[test]
+    fn create_index_should_reject_name() {
+        assert_unsupported("CREATE INDEX users_name ON users (name)");
+    }
+
+    #[test]
+    fn create_index_should_reject_unique() {
+        assert_unsupported("CREATE UNIQUE INDEX ON users (name)");
+    }
+
+    #[test]
+    fn create_index_should_reject_using() {
+        assert_unsupported("CREATE INDEX ON users USING hash (name)");
+    }
+
+    #[test]
+    fn create_index_should_reject_where() {
+        assert_unsupported("CREATE INDEX ON users (name) WHERE age > 18");
+    }
+
+    #[test]
+    fn create_index_should_reject_descending_column() {
+        assert_unsupported("CREATE INDEX ON users (name DESC)");
+    }
+
+    #[test]
+    fn create_index_should_reject_expression() {
+        assert_unsupported("CREATE INDEX ON users ((age + 1))");
+    }
+
+    #[test]
+    fn create_index_should_parse_single_column() {
+        let create_index = parse_create_index("CREATE INDEX ON users (name)");
+
+        let expected = CreateIndex {
+            table: "users".to_string(),
+            columns: vec!["name".to_string()],
+        };
+
+        assert_eq!(create_index, expected);
+    }
+
+    #[test]
+    fn create_index_should_parse_columns_in_order() {
+        let create_index = parse_create_index("CREATE INDEX ON users (name, age)");
+
+        let expected = CreateIndex {
+            table: "users".to_string(),
+            columns: vec!["name".to_string(), "age".to_string()],
+        };
+
+        assert_eq!(create_index, expected);
+    }
+
     fn parse_select(sql: &str) -> Select {
         match parse_statement(sql).unwrap() {
             Statement::Select(select) => select,
@@ -1371,6 +1457,13 @@ mod tests {
         match parse_statement(sql).unwrap() {
             Statement::CreateTable(table_def) => table_def,
             statement => panic!("expected CREATE TABLE, got {statement:?}"),
+        }
+    }
+
+    fn parse_create_index(sql: &str) -> CreateIndex {
+        match parse_statement(sql).unwrap() {
+            Statement::CreateIndex(create_index) => create_index,
+            statement => panic!("expected CREATE INDEX, got {statement:?}"),
         }
     }
 
