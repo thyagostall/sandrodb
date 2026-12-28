@@ -5,6 +5,7 @@ pub mod free_list;
 pub mod kv;
 pub mod node;
 pub mod pager;
+pub mod query;
 pub mod table;
 
 #[cfg(test)]

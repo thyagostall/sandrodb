@@ -17,6 +17,8 @@ pub enum Error {
     IndexNotFound(String),
     TransactionAborted,
     Conflict,
+    SqlSyntax(String),
+    UnsupportedSql(String),
     Io(io::Error),
 }
 
@@ -39,6 +41,8 @@ impl fmt::Display for Error {
             Error::IndexNotFound(columns) => write!(f, "no index covers columns {columns}"),
             Error::TransactionAborted => write!(f, "transaction was aborted by an earlier error"),
             Error::Conflict => write!(f, "a concurrent commit changed keys this transaction read"),
+            Error::SqlSyntax(reason) => write!(f, "SQL syntax error: {reason}"),
+            Error::UnsupportedSql(sql) => write!(f, "unsupported SQL: {sql}"),
             Error::Io(error) => write!(f, "I/O error: {error}"),
         }
     }
