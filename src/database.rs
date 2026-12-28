@@ -301,7 +301,7 @@ impl DatabaseTransaction<'_> {
         Ok(())
     }
 
-    fn load_table_def(&self, name: &str) -> Result<TableDef> {
+    pub(crate) fn load_table_def(&self, name: &str) -> Result<TableDef> {
         self.find_table_def(name)?
             .ok_or_else(|| Error::TableNotFound(name.to_string()))
     }

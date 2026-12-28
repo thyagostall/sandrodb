@@ -2,6 +2,7 @@ pub mod btree;
 pub mod database;
 pub mod error;
 pub mod evaluation;
+pub mod executor;
 pub mod free_list;
 pub mod kv;
 pub mod node;

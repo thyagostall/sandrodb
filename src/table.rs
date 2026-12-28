@@ -69,11 +69,11 @@ impl Record {
     }
 
     pub fn add_bytes(self, column: &str, bytes: &[u8]) -> Record {
-        self.add(column, Value::Bytes(bytes.to_vec()))
+        self.add_value(column, Value::Bytes(bytes.to_vec()))
     }
 
     pub fn add_int64(self, column: &str, int64: i64) -> Record {
-        self.add(column, Value::Int64(int64))
+        self.add_value(column, Value::Int64(int64))
     }
 
     pub fn column_names(&self) -> &[String] {
@@ -86,7 +86,7 @@ impl Record {
         Some(&self.values[index])
     }
 
-    fn add(mut self, column: &str, value: Value) -> Record {
+    pub fn add_value(mut self, column: &str, value: Value) -> Record {
         self.columns.push(column.to_string());
         self.values.push(value);
         self
@@ -172,6 +172,20 @@ impl TableDef {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub fn column_names(&self) -> Vec<&str> {
+        self.columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect()
+    }
+
+    pub fn primary_key_column_names(&self) -> Vec<&str> {
+        self.primary_key_columns()
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect()
     }
 
     pub fn prefix(&self) -> u32 {

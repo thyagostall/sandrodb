@@ -12,7 +12,17 @@ pub enum ExprValue {
 }
 
 impl ExprValue {
-    fn type_name(&self) -> &'static str {
+    pub fn into_value(self) -> Result<Value> {
+        match self {
+            ExprValue::Int64(number) => Ok(Value::Int64(number)),
+            ExprValue::Bytes(bytes) => Ok(Value::Bytes(bytes)),
+            ExprValue::Bool(_) => Err(Error::TypeMismatch(
+                "bool cannot be stored in a column".to_string(),
+            )),
+        }
+    }
+
+    pub(crate) fn type_name(&self) -> &'static str {
         match self {
             ExprValue::Bool(_) => "bool",
             ExprValue::Int64(_) => "int64",
