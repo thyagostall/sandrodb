@@ -1,6 +1,8 @@
 use std::fmt;
 use std::io;
 
+use sqlparser::parser::ParserError;
+
 #[derive(Debug)]
 pub enum Error {
     KeyInvalid,
@@ -60,5 +62,11 @@ impl std::error::Error for Error {
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Error {
         Error::Io(error)
+    }
+}
+
+impl From<ParserError> for Error {
+    fn from(error: ParserError) -> Error {
+        Error::SqlSyntax(error.to_string())
     }
 }

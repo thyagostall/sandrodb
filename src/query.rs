@@ -36,22 +36,213 @@ pub enum BinaryOperator {
     Divide,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Statement {
+    Select(Select),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Select {
+    pub outputs: Vec<SelectOutput>,
+    pub scan: Scan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectOutput {
+    AllColumns,
+    Expr { name: String, expr: Expr },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scan {
+    pub table: String,
+    pub filter: Option<Expr>,
+    pub offset: u64,
+    pub limit: Option<u64>,
+}
+
 pub fn parse_expr(sql: &str) -> Result<Expr> {
     let dialect = PostgreSqlDialect {};
 
-    let mut parser = Parser::new(&dialect)
-        .try_with_sql(sql)
-        .map_err(|error| Error::SqlSyntax(error.to_string()))?;
+    let mut parser = Parser::new(&dialect).try_with_sql(sql)?;
+    let sql_expr = parser.parse_expr()?;
 
-    let sql_expr = parser
-        .parse_expr()
-        .map_err(|error| Error::SqlSyntax(error.to_string()))?;
-
-    parser
-        .expect_token(&Token::EOF)
-        .map_err(|error| Error::SqlSyntax(error.to_string()))?;
-
+    parser.expect_token(&Token::EOF)?;
     convert_expr(&sql_expr)
+}
+
+pub fn parse_statement(sql: &str) -> Result<Statement> {
+    let dialect = PostgreSqlDialect {};
+    let sql_statements = Parser::parse_sql(&dialect, sql)?;
+
+    let [sql_statement] = sql_statements.as_slice() else {
+        return Err(Error::UnsupportedSql(
+            "expected exactly one statement".to_string(),
+        ));
+    };
+
+    match sql_statement {
+        ast::Statement::Query(sql_query) => convert_select(sql_query).map(Statement::Select),
+        _ => Err(Error::UnsupportedSql(sql_statement.to_string())),
+    }
+}
+
+fn convert_select(sql_query: &ast::Query) -> Result<Select> {
+    let ast::SetExpr::Select(sql_select) = sql_query.body.as_ref() else {
+        return Err(Error::UnsupportedSql(sql_query.to_string()));
+    };
+
+    if !is_plain_select(sql_query, sql_select) {
+        return Err(Error::UnsupportedSql(sql_query.to_string()));
+    }
+
+    let outputs = sql_select
+        .projection
+        .iter()
+        .map(convert_select_output)
+        .collect::<Result<_>>()?;
+    let (offset, limit) = convert_limit_clause(sql_query.limit_clause.as_ref())?;
+
+    let scan = Scan {
+        table: convert_table_name(&sql_select.from)?,
+        filter: sql_select
+            .selection
+            .as_ref()
+            .map(convert_expr)
+            .transpose()?,
+        offset,
+        limit,
+    };
+
+    Ok(Select { outputs, scan })
+}
+
+fn is_plain_select(sql_query: &ast::Query, sql_select: &ast::Select) -> bool {
+    let is_plain_query = sql_query.with.is_none()
+        && sql_query.order_by.is_none()
+        && sql_query.fetch.is_none()
+        && sql_query.locks.is_empty()
+        && sql_query.for_clause.is_none()
+        && sql_query.settings.is_none()
+        && sql_query.format_clause.is_none()
+        && sql_query.pipe_operators.is_empty();
+
+    let grouping_is_empty = sql_select.group_by == ast::GroupByExpr::Expressions(vec![], vec![])
+        && sql_select.having.is_none()
+        && sql_select.named_window.is_empty()
+        && sql_select.qualify.is_none();
+
+    let modifiers_are_empty = sql_select.distinct.is_none()
+        && sql_select.select_modifiers.is_none()
+        && sql_select.top.is_none()
+        && sql_select.into.is_none()
+        && sql_select.exclude.is_none()
+        && sql_select.value_table_mode.is_none()
+        && sql_select.optimizer_hints.is_empty()
+        && sql_select.flavor == ast::SelectFlavor::Standard;
+
+    let extra_clauses_are_empty = sql_select.lateral_views.is_empty()
+        && sql_select.prewhere.is_none()
+        && sql_select.connect_by.is_empty()
+        && sql_select.cluster_by.is_empty()
+        && sql_select.distribute_by.is_empty()
+        && sql_select.sort_by.is_empty();
+
+    is_plain_query && grouping_is_empty && modifiers_are_empty && extra_clauses_are_empty
+}
+
+fn convert_select_output(sql_select_item: &ast::SelectItem) -> Result<SelectOutput> {
+    match sql_select_item {
+        ast::SelectItem::Wildcard(options)
+            if *options == ast::WildcardAdditionalOptions::default() =>
+        {
+            Ok(SelectOutput::AllColumns)
+        }
+
+        ast::SelectItem::UnnamedExpr(ast::Expr::Identifier(identifier)) => Ok(SelectOutput::Expr {
+            name: identifier.value.clone(),
+            expr: Expr::Column(identifier.value.clone()),
+        }),
+
+        ast::SelectItem::UnnamedExpr(sql_expr) => Ok(SelectOutput::Expr {
+            name: sql_expr.to_string(),
+            expr: convert_expr(sql_expr)?,
+        }),
+
+        ast::SelectItem::ExprWithAlias {
+            expr: sql_expr,
+            alias,
+        } => Ok(SelectOutput::Expr {
+            name: alias.value.clone(),
+            expr: convert_expr(sql_expr)?,
+        }),
+
+        _ => Err(Error::UnsupportedSql(sql_select_item.to_string())),
+    }
+}
+
+fn convert_table_name(sql_from: &[ast::TableWithJoins]) -> Result<String> {
+    let [sql_table_with_joins] = sql_from else {
+        return Err(Error::UnsupportedSql(
+            "expected exactly one table in FROM".to_string(),
+        ));
+    };
+
+    let build_unsupported_error = || Error::UnsupportedSql(sql_table_with_joins.to_string());
+
+    let ast::TableWithJoins {
+        relation:
+            ast::TableFactor::Table {
+                name,
+                alias: None,
+                args: None,
+                ..
+            },
+        joins,
+    } = sql_table_with_joins
+    else {
+        return Err(build_unsupported_error());
+    };
+
+    let [ast::ObjectNamePart::Identifier(identifier)] = name.0.as_slice() else {
+        return Err(build_unsupported_error());
+    };
+
+    if !joins.is_empty() {
+        return Err(build_unsupported_error());
+    }
+
+    Ok(identifier.value.clone())
+}
+
+fn convert_limit_clause(sql_limit_clause: Option<&ast::LimitClause>) -> Result<(u64, Option<u64>)> {
+    match sql_limit_clause {
+        None => Ok((0, None)),
+
+        Some(ast::LimitClause::LimitOffset {
+            limit,
+            offset,
+            limit_by,
+        }) if limit_by.is_empty() => {
+            let offset = match offset {
+                Some(sql_offset) => convert_row_count(&sql_offset.value)?,
+                None => 0,
+            };
+
+            let limit = limit.as_ref().map(convert_row_count).transpose()?;
+
+            Ok((offset, limit))
+        }
+
+        Some(sql_limit_clause) => Err(Error::UnsupportedSql(sql_limit_clause.to_string())),
+    }
+}
+
+fn convert_row_count(sql_expr: &ast::Expr) -> Result<u64> {
+    match convert_expr(sql_expr)? {
+        Expr::Literal(Value::Int64(count)) if count >= 0 => Ok(count as u64),
+        _ => Err(Error::UnsupportedSql(sql_expr.to_string())),
+    }
 }
 
 fn convert_expr(sql_expr: &ast::Expr) -> Result<Expr> {
@@ -353,6 +544,223 @@ mod tests {
                 )
             )
         );
+    }
+
+    #[test]
+    fn parse_statement_should_reject_syntax_error() {
+        assert!(matches!(
+            parse_statement("SELECT FROM"),
+            Err(Error::SqlSyntax(_))
+        ));
+    }
+
+    #[test]
+    fn parse_statement_should_reject_empty_input() {
+        assert_unsupported("");
+    }
+
+    #[test]
+    fn parse_statement_should_reject_multiple_statements() {
+        assert_unsupported("SELECT a FROM users; SELECT b FROM users");
+    }
+
+    #[test]
+    fn parse_statement_should_reject_unsupported_statement() {
+        assert_unsupported("DROP TABLE users");
+    }
+
+    #[test]
+    fn select_should_reject_missing_from() {
+        assert_unsupported("SELECT 1");
+    }
+
+    #[test]
+    fn select_should_reject_multiple_tables() {
+        assert_unsupported("SELECT a FROM users, orders");
+    }
+
+    #[test]
+    fn select_should_reject_join() {
+        assert_unsupported("SELECT a FROM users JOIN orders ON a = b");
+    }
+
+    #[test]
+    fn select_should_reject_table_alias() {
+        assert_unsupported("SELECT a FROM users AS u");
+    }
+
+    #[test]
+    fn select_should_reject_qualified_table() {
+        assert_unsupported("SELECT a FROM public.users");
+    }
+
+    #[test]
+    fn select_should_reject_subquery_in_from() {
+        assert_unsupported("SELECT a FROM (SELECT a FROM users) AS inner_users");
+    }
+
+    #[test]
+    fn select_should_reject_qualified_wildcard() {
+        assert_unsupported("SELECT users.* FROM users");
+    }
+
+    #[test]
+    fn select_should_reject_distinct() {
+        assert_unsupported("SELECT DISTINCT a FROM users");
+    }
+
+    #[test]
+    fn select_should_reject_group_by() {
+        assert_unsupported("SELECT a FROM users GROUP BY a");
+    }
+
+    #[test]
+    fn select_should_reject_order_by() {
+        assert_unsupported("SELECT a FROM users ORDER BY a");
+    }
+
+    #[test]
+    fn select_should_reject_union() {
+        assert_unsupported("SELECT a FROM users UNION SELECT a FROM orders");
+    }
+
+    #[test]
+    fn select_should_reject_negative_limit() {
+        assert_unsupported("SELECT a FROM users LIMIT -1");
+    }
+
+    #[test]
+    fn select_should_reject_column_as_limit() {
+        assert_unsupported("SELECT a FROM users LIMIT a");
+    }
+
+    #[test]
+    fn select_should_reject_unsupported_output_expression() {
+        assert_unsupported("SELECT lower(a) FROM users");
+    }
+
+    #[test]
+    fn select_should_parse_table_without_filter_or_limit() {
+        let select = parse_select("SELECT a FROM users");
+
+        assert_eq!(
+            select.scan,
+            Scan {
+                table: "users".to_string(),
+                filter: None,
+                offset: 0,
+                limit: None,
+            }
+        );
+    }
+
+    #[test]
+    fn select_should_parse_all_columns() {
+        let select = parse_select("SELECT * FROM users");
+
+        assert_eq!(select.outputs, [SelectOutput::AllColumns]);
+    }
+
+    #[test]
+    fn select_should_name_column_output_after_column() {
+        let select = parse_select("SELECT age FROM users");
+
+        assert_eq!(select.outputs, [build_output("age", build_column("age"))]);
+    }
+
+    #[test]
+    fn select_should_name_output_after_alias() {
+        let select = parse_select("SELECT age AS years FROM users");
+
+        assert_eq!(select.outputs, [build_output("years", build_column("age"))]);
+    }
+
+    #[test]
+    fn select_should_name_expression_output_after_its_sql() {
+        let select = parse_select("SELECT age + 1 FROM users");
+
+        assert_eq!(
+            select.outputs,
+            [build_output(
+                "age + 1",
+                build_binary(
+                    BinaryOperator::Add,
+                    build_column("age"),
+                    Expr::Literal(Value::Int64(1))
+                )
+            )]
+        );
+    }
+
+    #[test]
+    fn select_should_keep_output_order() {
+        let select = parse_select("SELECT name, *, age FROM users");
+
+        assert_eq!(
+            select.outputs,
+            [
+                build_output("name", build_column("name")),
+                SelectOutput::AllColumns,
+                build_output("age", build_column("age")),
+            ]
+        );
+    }
+
+    #[test]
+    fn select_should_parse_where_as_filter() {
+        let select = parse_select("SELECT a FROM users WHERE age > 30");
+
+        assert_eq!(
+            select.scan.filter,
+            Some(build_binary(
+                BinaryOperator::Greater,
+                build_column("age"),
+                Expr::Literal(Value::Int64(30))
+            ))
+        );
+    }
+
+    #[test]
+    fn select_should_parse_limit() {
+        let select = parse_select("SELECT a FROM users LIMIT 10");
+
+        assert_eq!((select.scan.offset, select.scan.limit), (0, Some(10)));
+    }
+
+    #[test]
+    fn select_should_parse_offset() {
+        let select = parse_select("SELECT a FROM users OFFSET 5");
+
+        assert_eq!((select.scan.offset, select.scan.limit), (5, None));
+    }
+
+    #[test]
+    fn select_should_parse_limit_with_offset() {
+        let select = parse_select("SELECT a FROM users LIMIT 10 OFFSET 5");
+
+        assert_eq!((select.scan.offset, select.scan.limit), (5, Some(10)));
+    }
+
+    fn parse_select(sql: &str) -> Select {
+        let Statement::Select(select) = parse_statement(sql).unwrap();
+
+        select
+    }
+
+    fn assert_unsupported(sql: &str) {
+        let parsed = parse_statement(sql);
+
+        assert!(
+            matches!(parsed, Err(Error::UnsupportedSql(_))),
+            "{sql}: {parsed:?}"
+        );
+    }
+
+    fn build_output(name: &str, expr: Expr) -> SelectOutput {
+        SelectOutput::Expr {
+            name: name.to_string(),
+            expr,
+        }
     }
 
     fn build_column(name: &str) -> Expr {
