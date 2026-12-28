@@ -5,7 +5,7 @@ use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 
 use crate::error::{Error, Result};
-use crate::table::Value;
+use crate::table::{Column, TableDef, Value, ValueType};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
@@ -43,6 +43,7 @@ pub enum Statement {
     Insert(Insert),
     Update(Update),
     Delete(Delete),
+    CreateTable(TableDef),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,6 +161,10 @@ pub fn parse_statement(sql: &str) -> Result<Statement> {
         ast::Statement::Insert(sql_insert) => convert_insert(sql_insert).map(Statement::Insert),
         ast::Statement::Update(sql_update) => convert_update(sql_update).map(Statement::Update),
         ast::Statement::Delete(sql_delete) => convert_delete(sql_delete).map(Statement::Delete),
+        ast::Statement::CreateTable(sql_create_table) => {
+            convert_create_table(sql_create_table).map(Statement::CreateTable)
+        }
+
         _ => Err(Error::UnsupportedSql(sql_statement.to_string())),
     }
 }
@@ -362,6 +367,139 @@ fn convert_delete(sql_delete: &ast::Delete) -> Result<Delete> {
     };
 
     Ok(Delete { scan })
+}
+
+fn convert_create_table(sql_create_table: &ast::CreateTable) -> Result<TableDef> {
+    reject_unsupported_fields!(
+        sql_create_table,
+        ast::CreateTable {
+            name,
+            columns,
+            constraints,
+            hive_distribution,
+            table_options
+        }
+    )?;
+
+    if sql_create_table.hive_distribution != ast::HiveDistributionStyle::NONE
+        || sql_create_table.table_options != ast::CreateTableOptions::None
+    {
+        return Err(Error::UnsupportedSql(sql_create_table.to_string()));
+    }
+
+    let columns: Vec<Column> = sql_create_table
+        .columns
+        .iter()
+        .map(convert_column)
+        .collect::<Result<_>>()?;
+
+    let primary_key_column_names = extract_primary_key_column_names(sql_create_table)?;
+
+    let leading_column_names = columns
+        .iter()
+        .map(|column| &column.name)
+        .take(primary_key_column_names.len());
+
+    if !leading_column_names.eq(primary_key_column_names.iter()) {
+        return Err(Error::InvalidSchema(
+            "primary key columns must come first, in the same order".to_string(),
+        ));
+    }
+
+    TableDef::new(
+        &convert_object_name(&sql_create_table.name)?,
+        columns,
+        primary_key_column_names.len(),
+    )
+}
+
+fn convert_column(sql_column: &ast::ColumnDef) -> Result<Column> {
+    reject_unsupported_fields!(
+        sql_column,
+        ast::ColumnDef {
+            name,
+            data_type,
+            options
+        }
+    )?;
+
+    for sql_option in &sql_column.options {
+        reject_unsupported_fields!(sql_option, ast::ColumnOptionDef { option })?;
+
+        let ast::ColumnOption::PrimaryKey(sql_primary_key) = &sql_option.option else {
+            return Err(Error::UnsupportedSql(sql_column.to_string()));
+        };
+
+        reject_unsupported_fields!(sql_primary_key, ast::PrimaryKeyConstraint { columns })?;
+    }
+
+    Ok(Column::new(
+        &sql_column.name.value,
+        convert_data_type(&sql_column.data_type)?,
+    ))
+}
+
+fn convert_data_type(sql_data_type: &ast::DataType) -> Result<ValueType> {
+    match sql_data_type {
+        ast::DataType::BigInt(None) => Ok(ValueType::Int64),
+        ast::DataType::Bytea => Ok(ValueType::Bytes),
+        _ => Err(Error::UnsupportedSql(sql_data_type.to_string())),
+    }
+}
+
+fn extract_primary_key_column_names(sql_create_table: &ast::CreateTable) -> Result<Vec<String>> {
+    let column_primary_keys = sql_create_table
+        .columns
+        .iter()
+        .filter(|sql_column| is_primary_key_column(sql_column))
+        .map(|sql_column| Ok(vec![sql_column.name.value.clone()]));
+
+    let constraint_primary_keys = sql_create_table
+        .constraints
+        .iter()
+        .map(convert_primary_key_constraint);
+
+    let primary_keys: Vec<Vec<String>> = column_primary_keys
+        .chain(constraint_primary_keys)
+        .collect::<Result<_>>()?;
+
+    match primary_keys.as_slice() {
+        [] => Ok(Vec::new()),
+        [primary_key] => Ok(primary_key.clone()),
+        _ => Err(Error::InvalidSchema("multiple primary keys".to_string())),
+    }
+}
+
+fn is_primary_key_column(sql_column: &ast::ColumnDef) -> bool {
+    sql_column
+        .options
+        .iter()
+        .any(|sql_option| matches!(sql_option.option, ast::ColumnOption::PrimaryKey(_)))
+}
+
+fn convert_primary_key_constraint(sql_constraint: &ast::TableConstraint) -> Result<Vec<String>> {
+    let ast::TableConstraint::PrimaryKey(sql_primary_key) = sql_constraint else {
+        return Err(Error::UnsupportedSql(sql_constraint.to_string()));
+    };
+
+    reject_unsupported_fields!(sql_primary_key, ast::PrimaryKeyConstraint { columns })?;
+
+    sql_primary_key
+        .columns
+        .iter()
+        .map(convert_primary_key_column)
+        .collect()
+}
+
+fn convert_primary_key_column(sql_index_column: &ast::IndexColumn) -> Result<String> {
+    reject_unsupported_fields!(sql_index_column, ast::IndexColumn { column })?;
+    reject_unsupported_fields!(&sql_index_column.column, ast::OrderByExpr { expr })?;
+
+    let ast::Expr::Identifier(identifier) = &sql_index_column.column.expr else {
+        return Err(Error::UnsupportedSql(sql_index_column.to_string()));
+    };
+
+    Ok(identifier.value.clone())
 }
 
 fn convert_from_clause(sql_from: &[ast::TableWithJoins]) -> Result<String> {
@@ -1096,6 +1234,111 @@ mod tests {
         );
     }
 
+    #[test]
+    fn create_table_should_reject_missing_primary_key() {
+        assert_invalid_schema("CREATE TABLE users (id BIGINT, name BYTEA)");
+    }
+
+    #[test]
+    fn create_table_should_reject_multiple_primary_keys() {
+        assert_invalid_schema(
+            "CREATE TABLE users (id BIGINT PRIMARY KEY, name BYTEA, PRIMARY KEY (id))",
+        );
+    }
+
+    #[test]
+    fn create_table_should_reject_primary_key_after_first_column() {
+        assert_invalid_schema("CREATE TABLE users (id BIGINT, name BYTEA, PRIMARY KEY (name))");
+    }
+
+    #[test]
+    fn create_table_should_reject_primary_key_out_of_column_order() {
+        assert_invalid_schema("CREATE TABLE users (id BIGINT, name BYTEA, PRIMARY KEY (name, id))");
+    }
+
+    #[test]
+    fn create_table_should_reject_primary_key_on_unknown_column() {
+        assert_invalid_schema("CREATE TABLE users (id BIGINT, PRIMARY KEY (id, name))");
+    }
+
+    #[test]
+    fn create_table_should_reject_duplicate_column() {
+        assert_invalid_schema("CREATE TABLE users (id BIGINT PRIMARY KEY, id BYTEA)");
+    }
+
+    #[test]
+    fn create_table_should_reject_text_column() {
+        assert_unsupported("CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT)");
+    }
+
+    #[test]
+    fn create_table_should_reject_not_null() {
+        assert_unsupported("CREATE TABLE users (id BIGINT PRIMARY KEY, name BYTEA NOT NULL)");
+    }
+
+    #[test]
+    fn create_table_should_reject_unique_constraint() {
+        assert_unsupported("CREATE TABLE users (id BIGINT PRIMARY KEY, name BYTEA, UNIQUE (name))");
+    }
+
+    #[test]
+    fn create_table_should_reject_named_primary_key() {
+        assert_unsupported("CREATE TABLE users (id BIGINT, CONSTRAINT users_pk PRIMARY KEY (id))");
+    }
+
+    #[test]
+    fn create_table_should_reject_if_not_exists() {
+        assert_unsupported("CREATE TABLE IF NOT EXISTS users (id BIGINT PRIMARY KEY)");
+    }
+
+    #[test]
+    fn create_table_should_reject_temporary_table() {
+        assert_unsupported("CREATE TEMPORARY TABLE users (id BIGINT PRIMARY KEY)");
+    }
+
+    #[test]
+    fn create_table_should_reject_table_options() {
+        assert_unsupported("CREATE TABLE users (id BIGINT PRIMARY KEY) WITH (fillfactor = 70)");
+    }
+
+    #[test]
+    fn create_table_should_parse_column_primary_key() {
+        let table_def =
+            parse_create_table("CREATE TABLE users (id BIGINT PRIMARY KEY, name BYTEA)");
+
+        let expected = TableDef::new(
+            "users",
+            vec![
+                Column::new("id", ValueType::Int64),
+                Column::new("name", ValueType::Bytes),
+            ],
+            1,
+        )
+        .unwrap();
+
+        assert_eq!(table_def, expected);
+    }
+
+    #[test]
+    fn create_table_should_parse_composite_primary_key() {
+        let table_def = parse_create_table(
+            "CREATE TABLE users (id BIGINT, name BYTEA, age BIGINT, PRIMARY KEY (id, name))",
+        );
+
+        let expected = TableDef::new(
+            "users",
+            vec![
+                Column::new("id", ValueType::Int64),
+                Column::new("name", ValueType::Bytes),
+                Column::new("age", ValueType::Int64),
+            ],
+            2,
+        )
+        .unwrap();
+
+        assert_eq!(table_def, expected);
+    }
+
     fn parse_select(sql: &str) -> Select {
         match parse_statement(sql).unwrap() {
             Statement::Select(select) => select,
@@ -1121,6 +1364,13 @@ mod tests {
         match parse_statement(sql).unwrap() {
             Statement::Delete(delete) => delete,
             statement => panic!("expected DELETE, got {statement:?}"),
+        }
+    }
+
+    fn parse_create_table(sql: &str) -> TableDef {
+        match parse_statement(sql).unwrap() {
+            Statement::CreateTable(table_def) => table_def,
+            statement => panic!("expected CREATE TABLE, got {statement:?}"),
         }
     }
 
@@ -1155,6 +1405,15 @@ mod tests {
 
     fn build_column(name: &str) -> Expr {
         Expr::Column(name.to_string())
+    }
+
+    fn assert_invalid_schema(sql: &str) {
+        let parsed = parse_statement(sql);
+
+        assert!(
+            matches!(parsed, Err(Error::InvalidSchema(_))),
+            "{sql}: {parsed:?}"
+        );
     }
 
     fn build_binary(operator: BinaryOperator, left: Expr, right: Expr) -> Expr {
