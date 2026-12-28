@@ -60,28 +60,30 @@ impl DatabaseTransaction<'_> {
 
         let prefix = self.read_next_prefix()?;
         let table_def = table_def.with_prefix(prefix);
-        let counter_row = Record::new()
-            .add_bytes("key", NEXT_PREFIX_KEY)
-            .add_bytes("val", &(prefix + table_def.count_prefixes()).to_le_bytes());
-        let schema_row = Record::new()
-            .add_bytes("name", table_def.name().as_bytes())
-            .add_bytes(
-                "def",
-                &serde_json::to_vec(&table_def).expect("table definitions serialize"),
-            );
 
-        write_row(
-            &mut self.kv_transaction,
-            &build_meta_table_def(),
-            counter_row,
-            UpdateMode::Upsert,
-        )?;
-        write_row(
-            &mut self.kv_transaction,
-            &build_schema_table_def(),
-            schema_row,
-            UpdateMode::InsertOnly,
-        )?;
+        self.write_next_prefix(prefix + table_def.count_prefixes())?;
+        self.write_table_def(&table_def, UpdateMode::InsertOnly)
+    }
+
+    pub fn create_index(&mut self, table: &str, column_names: &[&str]) -> Result<()> {
+        reject_reserved_name(table)?;
+
+        let prefix = self.read_next_prefix()?;
+        let table_def = self
+            .load_table_def(table)?
+            .add_prefixed_index(column_names, prefix)?;
+
+        self.write_next_prefix(prefix + 1)?;
+        self.write_table_def(&table_def, UpdateMode::UpdateOnly)?;
+
+        let new_index_position = table_def.count_indexes() - 1;
+        let index_keys = self.encode_existing_index_keys(&table_def, new_index_position)?;
+
+        for index_key in index_keys {
+            self.kv_transaction
+                .insert(&index_key, &[], UpdateMode::Upsert)?;
+        }
+
         Ok(())
     }
 
@@ -97,8 +99,10 @@ impl DatabaseTransaction<'_> {
             &schema_primary_key,
         )?;
 
-        while let Some(key) = self.find_first_key(&table_def)? {
-            self.kv_transaction.remove(&key)?;
+        for index in table_def.index_ids() {
+            while let Some(key) = self.find_first_key(&table_def, index)? {
+                self.kv_transaction.remove(&key)?;
+            }
         }
 
         Ok(())
@@ -224,20 +228,77 @@ impl DatabaseTransaction<'_> {
         self.kv_transaction.abort();
     }
 
-    fn find_first_key(&self, table_def: &TableDef) -> Result<Option<Vec<u8>>> {
-        let mut cursor = self
-            .kv_transaction
-            .seek(&table_def.encode_start_key(), Comparison::GreaterEqual)?;
+    fn find_first_key(&self, table_def: &TableDef, index: IndexId) -> Result<Option<Vec<u8>>> {
+        let mut cursor = self.kv_transaction.seek(
+            &table_def.encode_index_start_key(index),
+            Comparison::GreaterEqual,
+        )?;
 
         let Some((key, _)) = cursor.next().transpose()? else {
             return Ok(None);
         };
 
-        if !table_def.is_key_in_table_or_indexes(key) {
+        if !table_def.is_key_in_index(index, key) {
             return Ok(None);
         }
 
         Ok(Some(key.to_vec()))
+    }
+
+    fn encode_existing_index_keys(
+        &self,
+        table_def: &TableDef,
+        index_position: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        let cursor = self
+            .kv_transaction
+            .seek(&table_def.encode_start_key(), Comparison::GreaterEqual)?;
+
+        let mut index_keys = Vec::new();
+
+        for entry in cursor {
+            let (key, encoded) = entry?;
+
+            if !table_def.is_key_in_table(key) {
+                break;
+            }
+
+            let row_values = table_def.decode_row_values(key, encoded)?;
+            index_keys.push(table_def.encode_secondary_index_key(index_position, &row_values));
+        }
+
+        Ok(index_keys)
+    }
+
+    fn write_table_def(&mut self, table_def: &TableDef, mode: UpdateMode) -> Result<()> {
+        let schema_row = Record::new()
+            .add_bytes("name", table_def.name().as_bytes())
+            .add_bytes(
+                "def",
+                &serde_json::to_vec(table_def).expect("table definitions serialize"),
+            );
+
+        write_row(
+            &mut self.kv_transaction,
+            &build_schema_table_def(),
+            schema_row,
+            mode,
+        )?;
+        Ok(())
+    }
+
+    fn write_next_prefix(&mut self, next_prefix: u32) -> Result<()> {
+        let counter_row = Record::new()
+            .add_bytes("key", NEXT_PREFIX_KEY)
+            .add_bytes("val", &next_prefix.to_le_bytes());
+
+        write_row(
+            &mut self.kv_transaction,
+            &build_meta_table_def(),
+            counter_row,
+            UpdateMode::Upsert,
+        )?;
+        Ok(())
     }
 
     fn load_table_def(&self, name: &str) -> Result<TableDef> {
@@ -580,6 +641,122 @@ mod tests {
     }
 
     #[test]
+    fn create_index_should_reject_reserved_name() {
+        let path = temp_path();
+        let db = Database::open(&path).unwrap();
+        let mut tx = db.begin();
+
+        let created = tx.create_index("@schema", &["def"]);
+
+        assert!(matches!(created, Err(Error::InvalidSchema(_))));
+    }
+
+    #[test]
+    fn create_index_should_fail_for_unknown_table() {
+        let path = temp_path();
+        let db = Database::open(&path).unwrap();
+        let mut tx = db.begin();
+
+        let created = tx.create_index("users", &["age"]);
+
+        assert!(matches!(created, Err(Error::TableNotFound(table)) if table == "users"));
+    }
+
+    #[test]
+    fn create_index_should_reject_unknown_column() {
+        let path = temp_path();
+        let db = open_database_with_users(&path);
+        let mut tx = db.begin();
+
+        let created = tx.create_index("users", &["email"]);
+
+        assert!(matches!(created, Err(Error::InvalidSchema(_))));
+    }
+
+    #[test]
+    fn create_index_should_reject_existing_index() {
+        let path = temp_path();
+        let db = open_database_with_indexed_users(&path);
+        let mut tx = db.begin();
+
+        let created = tx.create_index("users", &["age"]);
+
+        assert!(matches!(created, Err(Error::InvalidSchema(_))));
+    }
+
+    #[test]
+    fn create_index_should_give_index_next_free_prefix() {
+        let path = temp_path();
+        let db = open_database_with_users(&path);
+        let mut tx = db.begin();
+
+        tx.create_table(build_users_table_def("admins")).unwrap();
+
+        tx.create_index("users", &["age"]).unwrap();
+
+        let table_def = tx.load_table_def("users").unwrap();
+        let index_keys =
+            table_def.encode_index_keys(&[Value::Bytes(b"ana".to_vec()), Value::Int64(30)]);
+
+        assert_eq!(index_keys[0][..4], (FIRST_USER_PREFIX + 2).to_be_bytes());
+    }
+
+    #[test]
+    fn create_index_should_keep_its_prefix_from_next_table() {
+        let path = temp_path();
+        let db = open_database_with_users(&path);
+        let mut tx = db.begin();
+
+        tx.create_index("users", &["age"]).unwrap();
+        tx.create_table(build_users_table_def("admins")).unwrap();
+
+        assert_eq!(
+            tx.load_table_def("admins").unwrap().prefix(),
+            FIRST_USER_PREFIX + 2
+        );
+    }
+
+    #[test]
+    fn create_index_should_index_existing_rows() {
+        let path = temp_path();
+        let db = open_database_with_five_users(&path);
+        let mut tx = db.begin();
+
+        tx.create_index("users", &["age"]).unwrap();
+
+        assert_eq!(scan_user_names_by_age(&tx, 3), ["c"]);
+    }
+
+    #[test]
+    fn create_index_should_index_rows_inserted_later() {
+        let path = temp_path();
+        let db = open_database_with_users(&path);
+        let mut tx = db.begin();
+
+        tx.create_index("users", &["age"]).unwrap();
+
+        tx.insert("users", build_user_row("ana", 30)).unwrap();
+
+        assert_eq!(scan_user_names_by_age(&tx, 30), ["ana"]);
+    }
+
+    #[test]
+    fn create_index_should_keep_index_after_reopen() {
+        let path = temp_path();
+        let db = open_database_with_five_users(&path);
+        let mut tx = db.begin();
+
+        tx.create_index("users", &["age"]).unwrap();
+        tx.commit().unwrap();
+        drop(db);
+
+        let db = Database::open(&path).unwrap();
+        let tx = db.begin();
+
+        assert_eq!(scan_user_names_by_age(&tx, 3), ["c"]);
+    }
+
+    #[test]
     fn create_table_should_reject_reserved_name() {
         let path = temp_path();
         let db = Database::open(&path).unwrap();
@@ -808,7 +985,10 @@ mod tests {
 
         tx.drop_table("users").unwrap();
 
-        assert_eq!(tx.find_first_key(&table_def).unwrap(), None);
+        assert_eq!(
+            tx.find_first_key(&table_def, IndexId::PrimaryKey).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -821,6 +1001,30 @@ mod tests {
         tx.drop_table("users").unwrap();
 
         assert!(collect_age_index_keys(&tx).is_empty());
+    }
+
+    #[test]
+    fn drop_table_should_remove_keys_of_index_created_later() {
+        let path = temp_path();
+        let db = open_database_with_five_indexed_users(&path);
+        let mut tx = db.begin();
+
+        tx.create_table(build_users_table_def("admins")).unwrap();
+        tx.insert("admins", build_user_row("a", 1)).unwrap();
+
+        tx.create_index("users", &["age", "name"]).unwrap();
+        let table_def = tx.load_table_def("users").unwrap();
+
+        tx.drop_table("users").unwrap();
+
+        for index in table_def.index_ids() {
+            assert_eq!(tx.find_first_key(&table_def, index).unwrap(), None);
+        }
+
+        assert_eq!(
+            tx.get("admins", &build_user_primary_key("a")).unwrap(),
+            Some(build_user_row("a", 1))
+        );
     }
 
     #[test]
@@ -1589,6 +1793,21 @@ mod tests {
 
         let scanner = tx
             .scan("users", low_bound.as_ref(), high_bound.as_ref(), direction)
+            .unwrap();
+
+        collect_user_names(scanner)
+    }
+
+    fn scan_user_names_by_age(tx: &DatabaseTransaction, age: i64) -> Vec<String> {
+        let age_bound = Record::new().add_int64("age", age);
+
+        let scanner = tx
+            .scan(
+                "users",
+                Bound::Included(&age_bound),
+                Bound::Included(&age_bound),
+                Direction::Ascending,
+            )
             .unwrap();
 
         collect_user_names(scanner)

@@ -152,6 +152,17 @@ impl TableDef {
             )));
         }
 
+        if self
+            .indexes
+            .iter()
+            .any(|index| index.column_names == column_names)
+        {
+            return Err(Error::InvalidSchema(format!(
+                "index on ({}) already exists",
+                column_names.join(", ")
+            )));
+        }
+
         self.indexes.push(IndexDef {
             column_names,
             prefix: 0,
@@ -175,6 +186,24 @@ impl TableDef {
         }
 
         self
+    }
+
+    pub(crate) fn add_prefixed_index(self, column_names: &[&str], prefix: u32) -> Result<TableDef> {
+        let mut table_def = self.add_index(column_names)?;
+
+        if let Some(index) = table_def.indexes.last_mut() {
+            index.prefix = prefix;
+        }
+
+        Ok(table_def)
+    }
+
+    pub(crate) fn index_ids(&self) -> impl Iterator<Item = IndexId> {
+        std::iter::once(IndexId::PrimaryKey).chain((0..self.indexes.len()).map(IndexId::Secondary))
+    }
+
+    pub(crate) fn count_indexes(&self) -> usize {
+        self.indexes.len()
     }
 
     pub(crate) fn count_prefixes(&self) -> u32 {
@@ -321,32 +350,29 @@ impl TableDef {
             .collect())
     }
 
-    pub fn is_key_in_table_or_indexes(&self, key: &[u8]) -> bool {
-        let Some(prefix_bytes) = key.first_chunk::<4>() else {
-            return false;
-        };
-
-        (self.prefix..self.prefix + self.count_prefixes())
-            .contains(&u32::from_be_bytes(*prefix_bytes))
-    }
-
     pub fn decode_key(&self, key: &[u8]) -> Result<Vec<Value>> {
         self.decode_index_key(IndexId::PrimaryKey, key)
     }
 
     pub fn encode_index_keys(&self, row_values: &[Value]) -> Vec<Vec<u8>> {
-        self.indexes
-            .iter()
-            .map(|index| {
-                let mut key = index.prefix.to_be_bytes().to_vec();
-
-                for position in self.build_index_key_positions(index) {
-                    key.extend(encode_value(&row_values[position]));
-                }
-
-                key
-            })
+        (0..self.indexes.len())
+            .map(|position| self.encode_secondary_index_key(position, row_values))
             .collect()
+    }
+
+    pub(crate) fn encode_secondary_index_key(
+        &self,
+        position: usize,
+        row_values: &[Value],
+    ) -> Vec<u8> {
+        let index = &self.indexes[position];
+        let mut key = index.prefix.to_be_bytes().to_vec();
+
+        for column_position in self.build_index_key_positions(index) {
+            key.extend(encode_value(&row_values[column_position]));
+        }
+
+        key
     }
 
     pub fn decode_row_values(&self, key: &[u8], encoded: &[u8]) -> Result<Vec<Value>> {
@@ -589,6 +615,51 @@ mod tests {
         let added = build_table().add_index(&["field_bytes", "field_bytes"]);
 
         assert!(matches!(added, Err(Error::InvalidSchema(_))));
+    }
+
+    #[test]
+    fn add_index_should_reject_existing_index() {
+        let table = build_table().add_index(&["field_bytes"]).unwrap();
+
+        let added = table.add_index(&["field_bytes"]);
+
+        assert!(matches!(added, Err(Error::InvalidSchema(_))));
+    }
+
+    #[test]
+    fn add_index_should_accept_index_with_same_columns_in_other_order() {
+        let table = build_table()
+            .add_index(&["field_bytes", "field_int64"])
+            .unwrap();
+
+        let added = table.add_index(&["field_int64", "field_bytes"]);
+
+        assert!(added.is_ok());
+    }
+
+    #[test]
+    fn add_prefixed_index_should_give_index_its_prefix() {
+        let table = build_table()
+            .add_prefixed_index(&["field_bytes"], 200)
+            .unwrap();
+
+        let index_keys = table.encode_index_keys(&build_row_values());
+
+        assert_eq!(index_keys[0][..4], 200u32.to_be_bytes());
+    }
+
+    #[test]
+    fn add_prefixed_index_should_keep_prefixes_of_other_indexes() {
+        let table = build_table()
+            .add_index(&["field_bytes"])
+            .unwrap()
+            .with_prefix(100)
+            .add_prefixed_index(&["field_int64"], 200)
+            .unwrap();
+
+        let index_keys = table.encode_index_keys(&build_row_values());
+
+        assert_eq!(index_keys[0][..4], 101u32.to_be_bytes());
     }
 
     #[test]
@@ -1351,47 +1422,6 @@ mod tests {
         let table = build_table();
 
         assert!(table.is_key_in_table(&table.encode_key(&[build_bytes("a"), build_int64(1)])));
-    }
-
-    #[test]
-    fn is_key_in_table_or_indexes_should_reject_short_key() {
-        let table = build_table().add_index(&["field_bytes"]).unwrap();
-
-        assert!(!table.is_key_in_table_or_indexes(&[0x01, 0x02]));
-    }
-
-    #[test]
-    fn is_key_in_table_or_indexes_should_reject_key_of_next_table() {
-        let table = build_table()
-            .add_index(&["field_bytes"])
-            .unwrap()
-            .with_prefix(100);
-        let next_table = build_table().with_prefix(102);
-
-        assert!(!table.is_key_in_table_or_indexes(
-            &next_table.encode_key(&[build_bytes("a"), build_int64(1)])
-        ));
-    }
-
-    #[test]
-    fn is_key_in_table_or_indexes_should_accept_own_key() {
-        let table = build_table().add_index(&["field_bytes"]).unwrap();
-
-        assert!(
-            table
-                .is_key_in_table_or_indexes(&table.encode_key(&[build_bytes("a"), build_int64(1)]))
-        );
-    }
-
-    #[test]
-    fn is_key_in_table_or_indexes_should_accept_index_key() {
-        let table = build_table()
-            .add_index(&["field_bytes"])
-            .unwrap()
-            .with_prefix(100);
-        let index_keys = table.encode_index_keys(&build_row_values());
-
-        assert!(table.is_key_in_table_or_indexes(&index_keys[0]));
     }
 
     #[test]
