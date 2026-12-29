@@ -9,6 +9,7 @@ pub mod node;
 pub mod pager;
 mod planner;
 pub mod query;
+pub mod session;
 pub mod table;
 
 #[cfg(test)]

@@ -46,6 +46,9 @@ pub enum Statement {
     CreateTable(TableDef),
     CreateIndex(CreateIndex),
     DropTable(String),
+    Begin,
+    Commit,
+    Rollback,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,11 +102,11 @@ pub struct Scan {
 }
 
 macro_rules! reject_unsupported_fields {
-    (@json $serialized_node:expr, $sql_node:expr, $($field:ident),+) => {
+    (@json $serialized_node:expr, $sql_node:expr, $($field:ident),*) => {
         match $serialized_node {
             Some(JsonValue::Object(fields))
                 if fields.iter().all(|(name, value)| {
-                    [$(stringify!($field)),+].contains(&name.as_str()) || is_empty_json(value)
+                    [$(stringify!($field)),*].contains(&name.as_str()) || is_empty_json(value)
                 }) =>
             {
                 Ok(())
@@ -113,12 +116,12 @@ macro_rules! reject_unsupported_fields {
         }
     };
 
-    ($sql_node:expr, $($enum_type:ident)::+ => $variant:ident { $($field:ident),+ $(,)? }) => {{
+    ($sql_node:expr, $($enum_type:ident)::+ => $variant:ident { $($field:ident),* $(,)? }) => {{
         let sql_node = $sql_node;
 
         match sql_node {
-            $($enum_type)::+::$variant { $($field,)+ .. } => {
-                $(let _ = $field;)+
+            $($enum_type)::+::$variant { $($field,)* .. } => {
+                $(let _ = $field;)*
 
                 let serialized_node = serde_json::to_value(sql_node);
                 let serialized_fields = serialized_node
@@ -126,7 +129,7 @@ macro_rules! reject_unsupported_fields {
                     .ok()
                     .map(|serialized_node| &serialized_node[stringify!($variant)]);
 
-                reject_unsupported_fields!(@json serialized_fields, sql_node, $($field),+)
+                reject_unsupported_fields!(@json serialized_fields, sql_node, $($field),*)
             }
 
             _ => Err(Error::UnsupportedSql(sql_node.to_string())),
@@ -176,6 +179,24 @@ pub fn parse_statement(sql: &str) -> Result<Statement> {
         }
 
         ast::Statement::Drop { .. } => convert_drop_table(sql_statement).map(Statement::DropTable),
+
+        ast::Statement::StartTransaction { .. } => {
+            reject_unsupported_fields!(
+                sql_statement,
+                ast::Statement => StartTransaction { begin, transaction }
+            )?;
+            Ok(Statement::Begin)
+        }
+
+        ast::Statement::Commit { .. } => {
+            reject_unsupported_fields!(sql_statement, ast::Statement => Commit { end })?;
+            Ok(Statement::Commit)
+        }
+
+        ast::Statement::Rollback { .. } => {
+            reject_unsupported_fields!(sql_statement, ast::Statement => Rollback {})?;
+            Ok(Statement::Rollback)
+        }
 
         _ => Err(Error::UnsupportedSql(sql_statement.to_string())),
     }
@@ -1484,6 +1505,59 @@ mod tests {
             parse_statement("DROP TABLE users").unwrap(),
             Statement::DropTable("users".to_string())
         );
+    }
+
+    #[test]
+    fn begin_should_reject_isolation_level() {
+        assert_unsupported("BEGIN ISOLATION LEVEL SERIALIZABLE");
+    }
+
+    #[test]
+    fn begin_should_reject_read_only() {
+        assert_unsupported("BEGIN READ ONLY");
+    }
+
+    #[test]
+    fn begin_should_parse_begin() {
+        assert_eq!(parse_statement("BEGIN").unwrap(), Statement::Begin);
+    }
+
+    #[test]
+    fn begin_should_parse_start_transaction() {
+        assert_eq!(
+            parse_statement("START TRANSACTION").unwrap(),
+            Statement::Begin
+        );
+    }
+
+    #[test]
+    fn commit_should_reject_chain() {
+        assert_unsupported("COMMIT AND CHAIN");
+    }
+
+    #[test]
+    fn commit_should_parse_commit() {
+        assert_eq!(parse_statement("COMMIT").unwrap(), Statement::Commit);
+    }
+
+    #[test]
+    fn commit_should_parse_end() {
+        assert_eq!(parse_statement("END").unwrap(), Statement::Commit);
+    }
+
+    #[test]
+    fn rollback_should_reject_chain() {
+        assert_unsupported("ROLLBACK AND CHAIN");
+    }
+
+    #[test]
+    fn rollback_should_reject_savepoint() {
+        assert_unsupported("ROLLBACK TO SAVEPOINT before_insert");
+    }
+
+    #[test]
+    fn rollback_should_parse_rollback() {
+        assert_eq!(parse_statement("ROLLBACK").unwrap(), Statement::Rollback);
     }
 
     fn parse_select(sql: &str) -> Select {

@@ -4,7 +4,6 @@ use crate::evaluation::{ExprType, ExprValue, evaluate, infer_type};
 use crate::planner::{build_index_bounds, plan_index};
 use crate::query::{
     Assignment, CreateIndex, Delete, Expr, Insert, Scan, Select, SelectOutput, Statement, Update,
-    parse_statement,
 };
 use crate::table::{Record, TableDef};
 
@@ -29,6 +28,9 @@ pub enum CommandStatus {
     CreateTable,
     CreateIndex,
     DropTable,
+    Begin,
+    Commit,
+    Rollback,
 }
 
 struct MatchingRows<'a> {
@@ -122,8 +124,8 @@ impl Iterator for MatchingRows<'_> {
 }
 
 impl<'a> DatabaseTransaction<'a> {
-    pub fn execute(&mut self, sql: &str) -> Result<ResultSet<'_>> {
-        match parse_statement(sql)? {
+    pub fn execute(&mut self, statement: Statement) -> Result<ResultSet<'_>> {
+        match statement {
             Statement::Select(select) => self.execute_select(select),
 
             Statement::Insert(insert) => {
@@ -159,6 +161,10 @@ impl<'a> DatabaseTransaction<'a> {
                 self.drop_table(&table)?;
                 Ok(ResultSet::from_status(CommandStatus::DropTable))
             }
+
+            Statement::Begin | Statement::Commit | Statement::Rollback => Err(
+                Error::UnsupportedSql("transaction control inside a transaction".to_string()),
+            ),
         }
     }
 
@@ -357,17 +363,20 @@ mod tests {
 
     use super::*;
     use crate::database::Database;
+    use crate::query::parse_statement;
     use crate::test_helpers::temp_path;
 
     #[test]
-    fn execute_should_reject_syntax_error() {
+    fn execute_should_reject_transaction_control() {
         let path = temp_path();
         let db = Database::open(&path).unwrap();
         let mut tx = db.begin();
 
-        let executed = tx.execute("SELEC name FROM users");
+        for sql in ["BEGIN", "COMMIT", "ROLLBACK"] {
+            let executed = execute_sql(&mut tx, sql);
 
-        assert!(matches!(executed, Err(Error::SqlSyntax(_))));
+            assert!(matches!(executed, Err(Error::UnsupportedSql(_))), "{sql}");
+        }
     }
 
     #[test]
@@ -376,7 +385,7 @@ mod tests {
         let db = Database::open(&path).unwrap();
         let mut tx = db.begin();
 
-        let executed = tx.execute("SELECT name FROM users");
+        let executed = execute_sql(&mut tx, "SELECT name FROM users");
 
         assert!(matches!(executed, Err(Error::TableNotFound(table)) if table == "users"));
     }
@@ -409,7 +418,7 @@ mod tests {
         let db = open_database_with_users(&path);
         let mut tx = db.begin();
 
-        let result_set = tx.execute("SELECT name FROM users").unwrap();
+        let result_set = execute_sql(&mut tx, "SELECT name FROM users").unwrap();
 
         assert_eq!(result_set.status(), CommandStatus::Select);
     }
@@ -420,7 +429,7 @@ mod tests {
         let db = open_database_with_users(&path);
         let mut tx = db.begin();
 
-        let result_set = tx.execute("SELECT * FROM users").unwrap();
+        let result_set = execute_sql(&mut tx, "SELECT * FROM users").unwrap();
         let columns = result_set.columns().to_vec();
         let rows: Vec<Vec<ExprValue>> = result_set.collect::<Result<_>>().unwrap();
 
@@ -447,9 +456,7 @@ mod tests {
         let db = open_database_with_users(&path);
         let mut tx = db.begin();
 
-        let result_set = tx
-            .execute("SELECT name, age + 1, age > 26 FROM users")
-            .unwrap();
+        let result_set = execute_sql(&mut tx, "SELECT name, age + 1, age > 26 FROM users").unwrap();
 
         assert_eq!(
             result_set.columns(),
@@ -581,7 +588,7 @@ mod tests {
         let db = open_database_with_users(&path);
         let mut tx = db.begin();
 
-        let executed = tx.execute("INSERT INTO users VALUES ('ana', 31)");
+        let executed = execute_sql(&mut tx, "INSERT INTO users VALUES ('ana', 31)");
 
         assert!(matches!(executed, Err(Error::DuplicateKey(table)) if table == "users"));
     }
@@ -592,7 +599,7 @@ mod tests {
         let db = open_database_with_users(&path);
         let mut tx = db.begin();
 
-        let executed = tx.execute("INSERT INTO users VALUES ('dan', 1 = 1)");
+        let executed = execute_sql(&mut tx, "INSERT INTO users VALUES ('dan', 1 = 1)");
 
         assert!(matches!(executed, Err(Error::TypeMismatch(_))));
     }
@@ -603,7 +610,7 @@ mod tests {
         let db = open_database_with_users(&path);
         let mut tx = db.begin();
 
-        let executed = tx.execute("INSERT INTO users VALUES ('dan', 20, 1)");
+        let executed = execute_sql(&mut tx, "INSERT INTO users VALUES ('dan', 20, 1)");
 
         assert!(matches!(executed, Err(Error::SqlSyntax(_))));
     }
@@ -614,7 +621,7 @@ mod tests {
         let db = open_database_with_users(&path);
         let mut tx = db.begin();
 
-        let executed = tx.execute("INSERT INTO users (name) VALUES ('dan')");
+        let executed = execute_sql(&mut tx, "INSERT INTO users (name) VALUES ('dan')");
 
         assert!(matches!(executed, Err(Error::MissingColumn(column)) if column == "age"));
     }
@@ -660,7 +667,7 @@ mod tests {
         let db = open_database_with_users(&path);
         let mut tx = db.begin();
 
-        let executed = tx.execute("UPDATE users SET name = 'dan'");
+        let executed = execute_sql(&mut tx, "UPDATE users SET name = 'dan'");
 
         assert!(matches!(executed, Err(Error::UnsupportedSql(_))));
     }
@@ -671,7 +678,7 @@ mod tests {
         let db = open_database_with_users(&path);
         let mut tx = db.begin();
 
-        let executed = tx.execute("UPDATE users SET email = 'a'");
+        let executed = execute_sql(&mut tx, "UPDATE users SET email = 'a'");
 
         assert!(matches!(executed, Err(Error::UnknownColumn(column)) if column == "email"));
     }
@@ -682,7 +689,7 @@ mod tests {
         let db = open_database_with_users(&path);
         let mut tx = db.begin();
 
-        let executed = tx.execute("UPDATE users SET age = 1, age = 2");
+        let executed = execute_sql(&mut tx, "UPDATE users SET age = 1, age = 2");
 
         assert!(matches!(executed, Err(Error::DuplicateColumn(column)) if column == "age"));
     }
@@ -793,7 +800,7 @@ mod tests {
         let db = Database::open(&path).unwrap();
         let mut tx = db.begin();
 
-        let executed = tx.execute("DROP TABLE users");
+        let executed = execute_sql(&mut tx, "DROP TABLE users");
 
         assert!(matches!(executed, Err(Error::TableNotFound(table)) if table == "users"));
     }
@@ -806,7 +813,7 @@ mod tests {
 
         let status = execute_status(&mut tx, "DROP TABLE users");
 
-        let selected = tx.execute("SELECT name FROM users");
+        let selected = execute_sql(&mut tx, "SELECT name FROM users");
 
         assert_eq!(status, CommandStatus::DropTable);
         assert!(matches!(selected, Err(Error::TableNotFound(table)) if table == "users"));
@@ -839,12 +846,16 @@ mod tests {
         db
     }
 
+    fn execute_sql<'a>(tx: &'a mut DatabaseTransaction<'_>, sql: &str) -> Result<ResultSet<'a>> {
+        tx.execute(parse_statement(sql)?)
+    }
+
     fn execute_status(tx: &mut DatabaseTransaction, sql: &str) -> CommandStatus {
-        tx.execute(sql).unwrap().status()
+        execute_sql(tx, sql).unwrap().status()
     }
 
     fn collect_rows(tx: &mut DatabaseTransaction, sql: &str) -> Result<Vec<Vec<ExprValue>>> {
-        tx.execute(sql)?.collect()
+        execute_sql(tx, sql)?.collect()
     }
 
     fn build_result_column(name: &str, expr_type: ExprType) -> ResultColumn {
