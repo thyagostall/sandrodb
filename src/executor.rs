@@ -22,6 +22,7 @@ pub enum CommandStatus {
     Delete(u64),
     CreateTable,
     CreateIndex,
+    DropTable,
 }
 
 struct MatchingRows<'a> {
@@ -146,6 +147,11 @@ impl<'a> DatabaseTransaction<'a> {
 
                 self.create_index(&table, &column_names)?;
                 Ok(ResultSet::from_status(CommandStatus::CreateIndex))
+            }
+
+            Statement::DropTable(table) => {
+                self.drop_table(&table)?;
+                Ok(ResultSet::from_status(CommandStatus::DropTable))
             }
         }
     }
@@ -744,6 +750,31 @@ mod tests {
         let status = execute_status(&mut tx, "CREATE INDEX ON users (age)");
 
         assert_eq!(status, CommandStatus::CreateIndex);
+    }
+
+    #[test]
+    fn drop_table_should_fail_for_unknown_table() {
+        let path = temp_path();
+        let db = Database::open(&path).unwrap();
+        let mut tx = db.begin();
+
+        let executed = tx.execute("DROP TABLE users");
+
+        assert!(matches!(executed, Err(Error::TableNotFound(table)) if table == "users"));
+    }
+
+    #[test]
+    fn drop_table_should_remove_table() {
+        let path = temp_path();
+        let db = open_database_with_users(&path);
+        let mut tx = db.begin();
+
+        let status = execute_status(&mut tx, "DROP TABLE users");
+
+        let selected = tx.execute("SELECT name FROM users");
+
+        assert_eq!(status, CommandStatus::DropTable);
+        assert!(matches!(selected, Err(Error::TableNotFound(table)) if table == "users"));
     }
 
     fn open_database_with_users(path: &Path) -> Database {

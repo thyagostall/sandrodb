@@ -45,6 +45,7 @@ pub enum Statement {
     Delete(Delete),
     CreateTable(TableDef),
     CreateIndex(CreateIndex),
+    DropTable(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +174,8 @@ pub fn parse_statement(sql: &str) -> Result<Statement> {
         ast::Statement::CreateIndex(sql_create_index) => {
             convert_create_index(sql_create_index).map(Statement::CreateIndex)
         }
+
+        ast::Statement::Drop { .. } => convert_drop_table(sql_statement).map(Statement::DropTable),
 
         _ => Err(Error::UnsupportedSql(sql_statement.to_string())),
     }
@@ -519,6 +522,25 @@ fn convert_create_index(sql_create_index: &ast::CreateIndex) -> Result<CreateInd
         table: convert_object_name(&sql_create_index.table_name)?,
         columns,
     })
+}
+
+fn convert_drop_table(sql_statement: &ast::Statement) -> Result<String> {
+    reject_unsupported_fields!(sql_statement, ast::Statement => Drop { object_type, names })?;
+
+    let ast::Statement::Drop {
+        object_type: ast::ObjectType::Table,
+        names,
+        ..
+    } = sql_statement
+    else {
+        return Err(Error::UnsupportedSql(sql_statement.to_string()));
+    };
+
+    let [sql_name] = names.as_slice() else {
+        return Err(Error::UnsupportedSql(sql_statement.to_string()));
+    };
+
+    convert_object_name(sql_name)
 }
 
 fn convert_index_column(sql_index_column: &ast::IndexColumn) -> Result<String> {
@@ -931,7 +953,7 @@ mod tests {
 
     #[test]
     fn parse_statement_should_reject_unsupported_statement() {
-        assert_unsupported("DROP TABLE users");
+        assert_unsupported("TRUNCATE TABLE users");
     }
 
     #[test]
@@ -1421,6 +1443,47 @@ mod tests {
         };
 
         assert_eq!(create_index, expected);
+    }
+
+    #[test]
+    fn drop_table_should_reject_missing_name() {
+        assert!(matches!(
+            parse_statement("DROP TABLE"),
+            Err(Error::SqlSyntax(_))
+        ));
+    }
+
+    #[test]
+    fn drop_table_should_reject_if_exists() {
+        assert_unsupported("DROP TABLE IF EXISTS users");
+    }
+
+    #[test]
+    fn drop_table_should_reject_cascade() {
+        assert_unsupported("DROP TABLE users CASCADE");
+    }
+
+    #[test]
+    fn drop_table_should_reject_multiple_tables() {
+        assert_unsupported("DROP TABLE users, admins");
+    }
+
+    #[test]
+    fn drop_table_should_reject_qualified_table() {
+        assert_unsupported("DROP TABLE public.users");
+    }
+
+    #[test]
+    fn drop_table_should_reject_other_object_type() {
+        assert_unsupported("DROP VIEW users");
+    }
+
+    #[test]
+    fn drop_table_should_parse_table_name() {
+        assert_eq!(
+            parse_statement("DROP TABLE users").unwrap(),
+            Statement::DropTable("users".to_string())
+        );
     }
 
     fn parse_select(sql: &str) -> Select {
