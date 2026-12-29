@@ -60,7 +60,7 @@ fn build_field_info(column: &ResultColumn) -> FieldInfo {
     let field_type = match column.expr_type {
         ExprType::Bool => Type::BOOL,
         ExprType::Int64 => Type::INT8,
-        ExprType::Bytes => Type::BYTEA,
+        ExprType::Text => Type::TEXT,
     };
 
     FieldInfo::new(
@@ -77,7 +77,7 @@ fn encode_row(encoder: &mut DataRowEncoder, row: &[ExprValue]) -> PgWireResult<D
         match value {
             ExprValue::Bool(boolean) => encoder.encode_field(boolean)?,
             ExprValue::Int64(number) => encoder.encode_field(number)?,
-            ExprValue::Bytes(bytes) => encoder.encode_field(&bytes.as_slice())?,
+            ExprValue::Text(text) => encoder.encode_field(text)?,
         }
     }
 

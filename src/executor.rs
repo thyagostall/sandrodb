@@ -436,7 +436,7 @@ mod tests {
         assert_eq!(
             columns,
             [
-                build_result_column("name", ExprType::Bytes),
+                build_result_column("name", ExprType::Text),
                 build_result_column("age", ExprType::Int64),
             ]
         );
@@ -461,7 +461,7 @@ mod tests {
         assert_eq!(
             result_set.columns(),
             [
-                build_result_column("name", ExprType::Bytes),
+                build_result_column("name", ExprType::Text),
                 build_result_column("age + 1", ExprType::Int64),
                 build_result_column("age > 26", ExprType::Bool),
             ]
@@ -487,7 +487,7 @@ mod tests {
 
         let rows = collect_rows(&mut tx, "SELECT name FROM users WHERE age > 26").unwrap();
 
-        assert_eq!(rows, [[build_bytes("ana")], [build_bytes("carl")]]);
+        assert_eq!(rows, [[build_text("ana")], [build_text("carl")]]);
     }
 
     #[test]
@@ -498,7 +498,7 @@ mod tests {
 
         let rows = collect_rows(&mut tx, "SELECT name FROM users OFFSET 1").unwrap();
 
-        assert_eq!(rows, [[build_bytes("bob")], [build_bytes("carl")]]);
+        assert_eq!(rows, [[build_text("bob")], [build_text("carl")]]);
     }
 
     #[test]
@@ -509,7 +509,7 @@ mod tests {
 
         let rows = collect_rows(&mut tx, "SELECT name FROM users LIMIT 2").unwrap();
 
-        assert_eq!(rows, [[build_bytes("ana")], [build_bytes("bob")]]);
+        assert_eq!(rows, [[build_text("ana")], [build_text("bob")]]);
     }
 
     #[test]
@@ -520,7 +520,7 @@ mod tests {
 
         let rows = collect_rows(&mut tx, "SELECT name FROM users WHERE age > 26 OFFSET 1").unwrap();
 
-        assert_eq!(rows, [[build_bytes("carl")]]);
+        assert_eq!(rows, [[build_text("carl")]]);
     }
 
     #[test]
@@ -531,7 +531,7 @@ mod tests {
 
         let rows = collect_rows(&mut tx, "SELECT name FROM users WHERE age = 25").unwrap();
 
-        assert_eq!(rows, [[build_bytes("bob")]]);
+        assert_eq!(rows, [[build_text("bob")]]);
     }
 
     #[test]
@@ -549,9 +549,9 @@ mod tests {
         assert_eq!(
             rows,
             [
-                [build_bytes("bob")],
-                [build_bytes("ana")],
-                [build_bytes("carl")]
+                [build_text("bob")],
+                [build_text("ana")],
+                [build_text("carl")]
             ]
         );
     }
@@ -568,7 +568,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(rows, [[build_bytes("ana")], [build_bytes("carl")]]);
+        assert_eq!(rows, [[build_text("ana")], [build_text("carl")]]);
     }
 
     #[test]
@@ -756,7 +756,7 @@ mod tests {
 
         let rows = collect_rows(&mut tx, "SELECT name FROM users").unwrap();
         assert_eq!(status, CommandStatus::Delete(2));
-        assert_eq!(rows, [[build_bytes("bob")]]);
+        assert_eq!(rows, [[build_text("bob")]]);
     }
 
     #[test]
@@ -769,7 +769,7 @@ mod tests {
 
         let rows = collect_rows(&mut tx, "SELECT name FROM users").unwrap();
         assert_eq!(status, CommandStatus::Delete(1));
-        assert_eq!(rows, [[build_bytes("bob")], [build_bytes("carl")]]);
+        assert_eq!(rows, [[build_text("bob")], [build_text("carl")]]);
     }
 
     #[test]
@@ -778,7 +778,7 @@ mod tests {
         let db = Database::open(&path).unwrap();
         let mut tx = db.begin();
 
-        let status = execute_status(&mut tx, "CREATE TABLE users (name BYTEA PRIMARY KEY)");
+        let status = execute_status(&mut tx, "CREATE TABLE users (name TEXT PRIMARY KEY)");
 
         assert_eq!(status, CommandStatus::CreateTable);
     }
@@ -825,7 +825,7 @@ mod tests {
 
         execute_status(
             &mut tx,
-            "CREATE TABLE users (name BYTEA PRIMARY KEY, age BIGINT)",
+            "CREATE TABLE users (name TEXT PRIMARY KEY, age BIGINT)",
         );
         execute_status(
             &mut tx,
@@ -866,10 +866,10 @@ mod tests {
     }
 
     fn build_user_values(name: &str, age: i64) -> Vec<ExprValue> {
-        vec![build_bytes(name), ExprValue::Int64(age)]
+        vec![build_text(name), ExprValue::Int64(age)]
     }
 
-    fn build_bytes(text: &str) -> ExprValue {
-        ExprValue::Bytes(text.as_bytes().to_vec())
+    fn build_text(text: &str) -> ExprValue {
+        ExprValue::Text(text.to_string())
     }
 }

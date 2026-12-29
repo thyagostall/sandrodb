@@ -450,7 +450,7 @@ mod tests {
 
     #[test]
     fn build_index_bounds_should_put_equal_prefix_before_range() {
-        let city = build_record(&[("city", build_bytes("rio"))]);
+        let city = build_record(&[("city", build_text("rio"))]);
         let city_and_age = city.clone().add_value("age", Value::Int64(30));
 
         assert_eq!(
@@ -461,9 +461,9 @@ mod tests {
 
     fn build_users_table_def() -> TableDef {
         let columns = vec![
-            Column::new("name", ValueType::Bytes),
+            Column::new("name", ValueType::Text),
             Column::new("age", ValueType::Int64),
-            Column::new("city", ValueType::Bytes),
+            Column::new("city", ValueType::Text),
         ];
 
         TableDef::new("users", columns, 1)
@@ -501,7 +501,7 @@ mod tests {
             })
     }
 
-    fn build_bytes(text: &str) -> Value {
-        Value::Bytes(text.as_bytes().to_vec())
+    fn build_text(text: &str) -> Value {
+        Value::Text(text.to_string())
     }
 }

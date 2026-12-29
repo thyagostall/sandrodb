@@ -8,21 +8,21 @@ use crate::table::{Record, TableDef, Value, ValueType};
 pub enum ExprValue {
     Bool(bool),
     Int64(i64),
-    Bytes(Vec<u8>),
+    Text(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExprType {
     Bool,
     Int64,
-    Bytes,
+    Text,
 }
 
 impl ExprValue {
     pub fn into_value(self) -> Result<Value> {
         match self {
             ExprValue::Int64(number) => Ok(Value::Int64(number)),
-            ExprValue::Bytes(bytes) => Ok(Value::Bytes(bytes)),
+            ExprValue::Text(text) => Ok(Value::Text(text)),
             ExprValue::Bool(_) => Err(Error::TypeMismatch(
                 "bool cannot be stored in a column".to_string(),
             )),
@@ -33,7 +33,7 @@ impl ExprValue {
         match self {
             ExprValue::Bool(_) => "bool",
             ExprValue::Int64(_) => "int64",
-            ExprValue::Bytes(_) => "bytes",
+            ExprValue::Text(_) => "text",
         }
     }
 }
@@ -42,7 +42,7 @@ impl From<Value> for ExprValue {
     fn from(value: Value) -> ExprValue {
         match value {
             Value::Int64(number) => ExprValue::Int64(number),
-            Value::Bytes(bytes) => ExprValue::Bytes(bytes),
+            Value::Text(text) => ExprValue::Text(text),
         }
     }
 }
@@ -51,7 +51,7 @@ impl From<ValueType> for ExprType {
     fn from(value_type: ValueType) -> ExprType {
         match value_type {
             ValueType::Int64 => ExprType::Int64,
-            ValueType::Bytes => ExprType::Bytes,
+            ValueType::Text => ExprType::Text,
         }
     }
 }
@@ -174,9 +174,7 @@ fn evaluate_comparison(
         (ExprValue::Int64(left_number), ExprValue::Int64(right_number)) => {
             left_number.cmp(right_number)
         }
-        (ExprValue::Bytes(left_bytes), ExprValue::Bytes(right_bytes)) => {
-            left_bytes.cmp(right_bytes)
-        }
+        (ExprValue::Text(left_text), ExprValue::Text(right_text)) => left_text.cmp(right_text),
         _ => return Err(build_operand_error(operator, &left, &right)),
     };
 
@@ -242,8 +240,8 @@ mod tests {
     }
 
     #[test]
-    fn infer_type_should_return_bytes_for_bytes_column() {
-        assert_eq!(infer_type_on_user("name"), ExprType::Bytes);
+    fn infer_type_should_return_text_for_text_column() {
+        assert_eq!(infer_type_on_user("name"), ExprType::Text);
     }
 
     #[test]
@@ -252,8 +250,8 @@ mod tests {
     }
 
     #[test]
-    fn infer_type_should_return_bytes_for_bytes_literal() {
-        assert_eq!(infer_type_on_user("'bob'"), ExprType::Bytes);
+    fn infer_type_should_return_text_for_text_literal() {
+        assert_eq!(infer_type_on_user("'bob'"), ExprType::Text);
     }
 
     #[test]
@@ -302,13 +300,16 @@ mod tests {
     }
 
     #[test]
-    fn evaluate_should_read_bytes_column() {
-        assert_eq!(evaluate_on_user("name"), ExprValue::Bytes(b"ana".to_vec()));
+    fn evaluate_should_read_text_column() {
+        assert_eq!(evaluate_on_user("name"), ExprValue::Text("ana".to_string()));
     }
 
     #[test]
     fn evaluate_should_return_literal() {
-        assert_eq!(evaluate_on_user("'bob'"), ExprValue::Bytes(b"bob".to_vec()));
+        assert_eq!(
+            evaluate_on_user("'bob'"),
+            ExprValue::Text("bob".to_string())
+        );
     }
 
     #[test]
@@ -322,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn negate_should_reject_bytes() {
+    fn negate_should_reject_text() {
         assert_type_mismatch("-name");
     }
 
@@ -362,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    fn or_should_reject_bytes() {
+    fn or_should_reject_text() {
         assert_type_mismatch("age = 30 OR name");
     }
 
@@ -383,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn comparison_should_reject_int64_and_bytes() {
+    fn comparison_should_reject_int64_and_text() {
         assert_type_mismatch("age = name");
     }
 
@@ -393,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn equal_should_compare_bytes() {
+    fn equal_should_compare_text() {
         assert_eq!(evaluate_on_user("name = 'ana'"), ExprValue::Bool(true));
     }
 
@@ -416,7 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn less_should_compare_bytes_byte_by_byte() {
+    fn less_should_compare_text_byte_by_byte() {
         assert_eq!(evaluate_on_user("'B' < 'a'"), ExprValue::Bool(true));
     }
 
@@ -436,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn arithmetic_should_reject_bytes() {
+    fn arithmetic_should_reject_text() {
         assert_type_mismatch("name + 1");
     }
 
@@ -489,7 +490,7 @@ mod tests {
 
     fn build_user_table() -> TableDef {
         let columns = vec![
-            Column::new("name", ValueType::Bytes),
+            Column::new("name", ValueType::Text),
             Column::new("age", ValueType::Int64),
         ];
 
@@ -497,7 +498,7 @@ mod tests {
     }
 
     fn build_user_row() -> Record {
-        Record::new().add_bytes("name", b"ana").add_int64("age", 30)
+        Record::new().add_text("name", "ana").add_int64("age", 30)
     }
 
     fn infer_type_on_user(sql: &str) -> ExprType {

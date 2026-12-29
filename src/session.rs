@@ -471,7 +471,7 @@ mod tests {
         execute_all(
             &mut Session::new(&db),
             &[
-                "CREATE TABLE users (name BYTEA PRIMARY KEY, age BIGINT)",
+                "CREATE TABLE users (name TEXT PRIMARY KEY, age BIGINT)",
                 "INSERT INTO users VALUES ('ana', 30)",
             ],
         );
@@ -504,7 +504,7 @@ mod tests {
             .rows
             .into_iter()
             .map(|row| match row.as_slice() {
-                [ExprValue::Bytes(name)] => String::from_utf8(name.clone()).unwrap(),
+                [ExprValue::Text(name)] => name.clone(),
                 row => panic!("expected one name, got {row:?}"),
             })
             .collect()

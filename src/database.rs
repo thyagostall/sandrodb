@@ -10,7 +10,7 @@ const META_PREFIX: u32 = 1;
 const SCHEMA_PREFIX: u32 = 2;
 const FIRST_USER_PREFIX: u32 = 1000;
 
-const NEXT_PREFIX_KEY: &[u8] = b"next_prefix";
+const NEXT_PREFIX_KEY: &str = "next_prefix";
 
 pub struct Database {
     kv: Kv,
@@ -91,7 +91,7 @@ impl DatabaseTransaction<'_> {
         reject_reserved_name(table)?;
 
         let table_def = self.load_table_def(table)?;
-        let schema_primary_key = Record::new().add_bytes("name", table.as_bytes());
+        let schema_primary_key = Record::new().add_text("name", table);
 
         delete_row(
             &mut self.kv_transaction,
@@ -282,12 +282,10 @@ impl DatabaseTransaction<'_> {
     }
 
     fn write_table_def(&mut self, table_def: &TableDef, mode: UpdateMode) -> Result<()> {
+        let def_json = serde_json::to_string(table_def).expect("table definitions serialize");
         let schema_row = Record::new()
-            .add_bytes("name", table_def.name().as_bytes())
-            .add_bytes(
-                "def",
-                &serde_json::to_vec(table_def).expect("table definitions serialize"),
-            );
+            .add_text("name", table_def.name())
+            .add_text("def", &def_json);
 
         write_row(
             &mut self.kv_transaction,
@@ -300,8 +298,8 @@ impl DatabaseTransaction<'_> {
 
     fn write_next_prefix(&mut self, next_prefix: u32) -> Result<()> {
         let counter_row = Record::new()
-            .add_bytes("key", NEXT_PREFIX_KEY)
-            .add_bytes("val", &next_prefix.to_le_bytes());
+            .add_text("key", NEXT_PREFIX_KEY)
+            .add_int64("val", i64::from(next_prefix));
 
         write_row(
             &mut self.kv_transaction,
@@ -318,7 +316,7 @@ impl DatabaseTransaction<'_> {
     }
 
     fn find_table_def(&self, name: &str) -> Result<Option<TableDef>> {
-        let primary_key = Record::new().add_bytes("name", name.as_bytes());
+        let primary_key = Record::new().add_text("name", name);
 
         let Some(schema_row) = read_row(
             &self.kv_transaction,
@@ -329,17 +327,17 @@ impl DatabaseTransaction<'_> {
             return Ok(None);
         };
 
-        let Some(Value::Bytes(def_json)) = schema_row.get("def") else {
+        let Some(Value::Text(def_json)) = schema_row.get("def") else {
             return Err(Error::Corrupt);
         };
 
-        serde_json::from_slice(def_json)
+        serde_json::from_str(def_json)
             .map(Some)
             .map_err(|_| Error::Corrupt)
     }
 
     fn read_next_prefix(&self) -> Result<u32> {
-        let primary_key = Record::new().add_bytes("key", NEXT_PREFIX_KEY);
+        let primary_key = Record::new().add_text("key", NEXT_PREFIX_KEY);
 
         let Some(counter_row) =
             read_row(&self.kv_transaction, &build_meta_table_def(), &primary_key)?
@@ -347,16 +345,11 @@ impl DatabaseTransaction<'_> {
             return Ok(FIRST_USER_PREFIX);
         };
 
-        let Some(Value::Bytes(counter_bytes)) = counter_row.get("val") else {
+        let Some(Value::Int64(next_prefix)) = counter_row.get("val") else {
             return Err(Error::Corrupt);
         };
 
-        let prefix_bytes = counter_bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| Error::Corrupt)?;
-
-        Ok(u32::from_le_bytes(prefix_bytes))
+        u32::try_from(*next_prefix).map_err(|_| Error::Corrupt)
     }
 }
 
@@ -487,24 +480,24 @@ fn remove_index_keys(
 }
 
 fn build_meta_table_def() -> TableDef {
-    build_internal_table_def("@meta", "key", "val", META_PREFIX)
+    let columns = vec![
+        Column::new("key", ValueType::Text),
+        Column::new("val", ValueType::Int64),
+    ];
+
+    build_internal_table_def("@meta", columns, META_PREFIX)
 }
 
 fn build_schema_table_def() -> TableDef {
-    build_internal_table_def("@table", "name", "def", SCHEMA_PREFIX)
-}
-
-fn build_internal_table_def(
-    name: &str,
-    key_column: &str,
-    value_column: &str,
-    prefix: u32,
-) -> TableDef {
     let columns = vec![
-        Column::new(key_column, ValueType::Bytes),
-        Column::new(value_column, ValueType::Bytes),
+        Column::new("name", ValueType::Text),
+        Column::new("def", ValueType::Text),
     ];
 
+    build_internal_table_def("@table", columns, SCHEMA_PREFIX)
+}
+
+fn build_internal_table_def(name: &str, columns: Vec<Column>, prefix: u32) -> TableDef {
     TableDef::new(name, columns, 1)
         .expect("internal tables are valid")
         .with_prefix(prefix)
@@ -707,7 +700,7 @@ mod tests {
 
         let table_def = tx.load_table_def("users").unwrap();
         let index_keys =
-            table_def.encode_index_keys(&[Value::Bytes(b"ana".to_vec()), Value::Int64(30)]);
+            table_def.encode_index_keys(&[Value::Text("ana".to_string()), Value::Int64(30)]);
 
         assert_eq!(index_keys[0][..4], (FIRST_USER_PREFIX + 2).to_be_bytes());
     }
@@ -830,7 +823,7 @@ mod tests {
 
         let table_def = tx.load_table_def("users").unwrap();
         let index_keys =
-            table_def.encode_index_keys(&[Value::Bytes(b"ana".to_vec()), Value::Int64(30)]);
+            table_def.encode_index_keys(&[Value::Text("ana".to_string()), Value::Int64(30)]);
 
         assert_eq!(index_keys[0][..4], (FIRST_USER_PREFIX + 1).to_be_bytes());
     }
@@ -1299,7 +1292,7 @@ mod tests {
         let path = temp_path();
         let db = open_database_with_five_indexed_users(&path);
         let tx = db.begin();
-        let bound = Record::new().add_bytes("age", b"30");
+        let bound = Record::new().add_text("age", "30");
 
         let scanned = tx.scan("users", Included(&bound), Unbounded, Direction::Ascending);
 
@@ -1312,7 +1305,7 @@ mod tests {
         let db = open_database_with_five_indexed_users(&path);
         let mut tx = db.begin();
         let table_def = tx.load_table_def("users").unwrap();
-        let row_key = table_def.encode_key(&[Value::Bytes(b"b".to_vec())]);
+        let row_key = table_def.encode_key(&[Value::Text("b".to_string())]);
         tx.kv_transaction.remove(&row_key).unwrap();
         let bound = Record::new().add_int64("age", 10);
 
@@ -1827,7 +1820,7 @@ mod tests {
     fn collect_user_names(scanner: Scanner) -> Vec<String> {
         scanner
             .map(|row| match row.unwrap().get("name") {
-                Some(Value::Bytes(name)) => String::from_utf8(name.clone()).unwrap(),
+                Some(Value::Text(name)) => name.clone(),
                 _ => panic!("user rows have a name"),
             })
             .collect()
@@ -1835,7 +1828,7 @@ mod tests {
 
     fn build_users_table_def(name: &str) -> TableDef {
         let columns = vec![
-            Column::new("name", ValueType::Bytes),
+            Column::new("name", ValueType::Text),
             Column::new("age", ValueType::Int64),
         ];
 
@@ -1848,7 +1841,7 @@ mod tests {
 
     fn build_age_index_key(name: &str, age: i64) -> Vec<u8> {
         let table_def = build_indexed_users_table_def("users").with_prefix(FIRST_USER_PREFIX);
-        let row_values = [Value::Bytes(name.as_bytes().to_vec()), Value::Int64(age)];
+        let row_values = [Value::Text(name.to_string()), Value::Int64(age)];
 
         table_def.encode_index_keys(&row_values).remove(0)
     }
@@ -1872,6 +1865,6 @@ mod tests {
     }
 
     fn build_user_primary_key(name: &str) -> Record {
-        Record::new().add_bytes("name", name.as_bytes())
+        Record::new().add_text("name", name)
     }
 }

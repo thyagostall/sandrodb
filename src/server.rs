@@ -140,14 +140,14 @@ mod tests {
         let server = start_server();
         let mut client = TestClient::connect(&server);
 
-        client.execute("CREATE TABLE users (name BYTEA PRIMARY KEY, age BIGINT)");
+        client.execute("CREATE TABLE users (name TEXT PRIMARY KEY, age BIGINT)");
 
         let reply = client.execute("SELECT * FROM users");
 
         assert_eq!(
             reply.columns,
             [
-                ("name".to_string(), Type::BYTEA.oid()),
+                ("name".to_string(), Type::TEXT.oid()),
                 ("age".to_string(), Type::INT8.oid()),
             ]
         );
@@ -161,8 +161,8 @@ mod tests {
     }
 
     #[test]
-    fn select_should_send_bytes_as_hex() {
-        assert_value_sent("name", Type::BYTEA, "\\x616e61");
+    fn select_should_send_text_unchanged() {
+        assert_value_sent("name", Type::TEXT, "ana");
     }
 
     #[test]
@@ -179,7 +179,7 @@ mod tests {
 
         let reply = client.execute("SELECT name, age FROM users");
 
-        assert_eq!(reply.rows, [["\\x616e61", "30"], ["\\x626f62", "25"]]);
+        assert_eq!(reply.rows, [["ana", "30"], ["bob", "25"]]);
         assert_eq!(reply.command_tag.as_deref(), Some("SELECT 2"));
     }
 
@@ -467,7 +467,7 @@ mod tests {
         let server = start_server();
         let mut client = TestClient::connect(&server);
 
-        client.execute("CREATE TABLE users (name BYTEA PRIMARY KEY, age BIGINT)");
+        client.execute("CREATE TABLE users (name TEXT PRIMARY KEY, age BIGINT)");
         client.execute("INSERT INTO users VALUES ('ana', 30)");
 
         server

@@ -22,7 +22,7 @@ pub use cursor::RecordingCursor;
 use read_set::{KeyRange, ReadSet};
 
 pub const MAGIC: &[u8; 8] = b"SandroDB";
-pub const FORMAT_VERSION: u64 = 3;
+pub const FORMAT_VERSION: u64 = 4;
 pub const META_SIZE: usize = 72;
 
 pub struct Kv {

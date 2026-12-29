@@ -475,7 +475,7 @@ fn convert_column(sql_column: &ast::ColumnDef) -> Result<Column> {
 fn convert_data_type(sql_data_type: &ast::DataType) -> Result<ValueType> {
     match sql_data_type {
         ast::DataType::BigInt(None) => Ok(ValueType::Int64),
-        ast::DataType::Bytea => Ok(ValueType::Bytes),
+        ast::DataType::Text => Ok(ValueType::Text),
         _ => Err(Error::UnsupportedSql(sql_data_type.to_string())),
     }
 }
@@ -697,7 +697,7 @@ fn convert_value(sql_value: &ast::Value) -> Result<Value> {
             .map(Value::Int64)
             .map_err(|_| Error::UnsupportedSql(sql_value.to_string())),
 
-        ast::Value::SingleQuotedString(text) => Ok(Value::Bytes(text.as_bytes().to_vec())),
+        ast::Value::SingleQuotedString(text) => Ok(Value::Text(text.to_string())),
         _ => Err(Error::UnsupportedSql(sql_value.to_string())),
     }
 }
@@ -823,10 +823,10 @@ mod tests {
     }
 
     #[test]
-    fn parse_expr_should_parse_string_as_bytes() {
+    fn parse_expr_should_parse_string_as_text() {
         assert_eq!(
             parse_expr("'ana'").unwrap(),
-            Expr::Literal(Value::Bytes(b"ana".to_vec()))
+            Expr::Literal(Value::Text("ana".to_string()))
         );
     }
 
@@ -948,7 +948,7 @@ mod tests {
                 build_binary(
                     BinaryOperator::Equal,
                     build_column("c"),
-                    Expr::Literal(Value::Bytes(b"x".to_vec()))
+                    Expr::Literal(Value::Text("x".to_string()))
                 )
             )
         );
@@ -1203,11 +1203,11 @@ mod tests {
                 columns: Some(vec!["name".to_string(), "age".to_string()]),
                 rows: vec![
                     vec![
-                        Expr::Literal(Value::Bytes(b"ana".to_vec())),
+                        Expr::Literal(Value::Text("ana".to_string())),
                         build_int64(30)
                     ],
                     vec![
-                        Expr::Literal(Value::Bytes(b"bob".to_vec())),
+                        Expr::Literal(Value::Text("bob".to_string())),
                         build_int64(-1)
                     ],
                 ],
@@ -1248,7 +1248,7 @@ mod tests {
                     },
                     Assignment {
                         column: "name".to_string(),
-                        expr: Expr::Literal(Value::Bytes(b"ana".to_vec())),
+                        expr: Expr::Literal(Value::Text("ana".to_string())),
                     },
                 ],
                 scan: build_users_scan(None, None),
@@ -1309,24 +1309,24 @@ mod tests {
 
     #[test]
     fn create_table_should_reject_missing_primary_key() {
-        assert_invalid_schema("CREATE TABLE users (id BIGINT, name BYTEA)");
+        assert_invalid_schema("CREATE TABLE users (id BIGINT, name TEXT)");
     }
 
     #[test]
     fn create_table_should_reject_multiple_primary_keys() {
         assert_invalid_schema(
-            "CREATE TABLE users (id BIGINT PRIMARY KEY, name BYTEA, PRIMARY KEY (id))",
+            "CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT, PRIMARY KEY (id))",
         );
     }
 
     #[test]
     fn create_table_should_reject_primary_key_after_first_column() {
-        assert_invalid_schema("CREATE TABLE users (id BIGINT, name BYTEA, PRIMARY KEY (name))");
+        assert_invalid_schema("CREATE TABLE users (id BIGINT, name TEXT, PRIMARY KEY (name))");
     }
 
     #[test]
     fn create_table_should_reject_primary_key_out_of_column_order() {
-        assert_invalid_schema("CREATE TABLE users (id BIGINT, name BYTEA, PRIMARY KEY (name, id))");
+        assert_invalid_schema("CREATE TABLE users (id BIGINT, name TEXT, PRIMARY KEY (name, id))");
     }
 
     #[test]
@@ -1336,22 +1336,22 @@ mod tests {
 
     #[test]
     fn create_table_should_reject_duplicate_column() {
-        assert_invalid_schema("CREATE TABLE users (id BIGINT PRIMARY KEY, id BYTEA)");
+        assert_invalid_schema("CREATE TABLE users (id BIGINT PRIMARY KEY, id TEXT)");
     }
 
     #[test]
-    fn create_table_should_reject_text_column() {
-        assert_unsupported("CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT)");
+    fn create_table_should_reject_bytea_column() {
+        assert_unsupported("CREATE TABLE users (id BIGINT PRIMARY KEY, name BYTEA)");
     }
 
     #[test]
     fn create_table_should_reject_not_null() {
-        assert_unsupported("CREATE TABLE users (id BIGINT PRIMARY KEY, name BYTEA NOT NULL)");
+        assert_unsupported("CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT NOT NULL)");
     }
 
     #[test]
     fn create_table_should_reject_unique_constraint() {
-        assert_unsupported("CREATE TABLE users (id BIGINT PRIMARY KEY, name BYTEA, UNIQUE (name))");
+        assert_unsupported("CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT, UNIQUE (name))");
     }
 
     #[test]
@@ -1376,14 +1376,13 @@ mod tests {
 
     #[test]
     fn create_table_should_parse_column_primary_key() {
-        let table_def =
-            parse_create_table("CREATE TABLE users (id BIGINT PRIMARY KEY, name BYTEA)");
+        let table_def = parse_create_table("CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT)");
 
         let expected = TableDef::new(
             "users",
             vec![
                 Column::new("id", ValueType::Int64),
-                Column::new("name", ValueType::Bytes),
+                Column::new("name", ValueType::Text),
             ],
             1,
         )
@@ -1395,14 +1394,14 @@ mod tests {
     #[test]
     fn create_table_should_parse_composite_primary_key() {
         let table_def = parse_create_table(
-            "CREATE TABLE users (id BIGINT, name BYTEA, age BIGINT, PRIMARY KEY (id, name))",
+            "CREATE TABLE users (id BIGINT, name TEXT, age BIGINT, PRIMARY KEY (id, name))",
         );
 
         let expected = TableDef::new(
             "users",
             vec![
                 Column::new("id", ValueType::Int64),
-                Column::new("name", ValueType::Bytes),
+                Column::new("name", ValueType::Text),
                 Column::new("age", ValueType::Int64),
             ],
             2,
