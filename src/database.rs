@@ -133,6 +133,17 @@ impl DatabaseTransaction<'_> {
             .find_index(&bound_records)
             .ok_or_else(|| Error::IndexNotFound(describe_bound_columns(&bound_records)))?;
 
+        self.read_index_range(table_def, index, low, high, direction)
+    }
+
+    pub(crate) fn read_index_range(
+        &self,
+        table_def: TableDef,
+        index: IndexId,
+        low: Bound<&Record>,
+        high: Bound<&Record>,
+        direction: Direction,
+    ) -> Result<Scanner<'_>> {
         let low_key = encode_bound_key(
             &table_def,
             index,

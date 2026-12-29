@@ -1,8 +1,7 @@
-use std::ops::Bound::Unbounded;
-
 use crate::database::{DatabaseTransaction, Direction, Scanner};
 use crate::error::{Error, Result};
 use crate::evaluation::{ExprValue, evaluate};
+use crate::planner::{build_index_bounds, plan_index};
 use crate::query::{
     Assignment, CreateIndex, Delete, Expr, Insert, Scan, Select, SelectOutput, Statement, Update,
     parse_statement,
@@ -61,9 +60,19 @@ impl Iterator for ResultSet<'_> {
 
 impl<'a> MatchingRows<'a> {
     fn new(transaction: &'a DatabaseTransaction<'a>, scan: &Scan) -> Result<MatchingRows<'a>> {
+        let table_def = transaction.load_table_def(&scan.table)?;
+        let plan = plan_index(scan.filter.as_ref(), &table_def);
+        let (low, high) = build_index_bounds(&plan);
+
         Ok(MatchingRows {
-            scanner: transaction.scan(&scan.table, Unbounded, Unbounded, Direction::Ascending)?,
-            filter: scan.filter.clone(),
+            scanner: transaction.read_index_range(
+                table_def,
+                plan.index,
+                low.as_ref(),
+                high.as_ref(),
+                Direction::Ascending,
+            )?,
+            filter: plan.filter,
 
             rows_to_skip: scan.offset,
             rows_left: scan.limit,
@@ -467,6 +476,65 @@ mod tests {
     }
 
     #[test]
+    fn select_should_find_rows_by_index_equal() {
+        let path = temp_path();
+        let db = open_database_with_indexed_users(&path);
+        let mut tx = db.begin();
+
+        let rows = collect_rows(&mut tx, "SELECT name FROM users WHERE age = 25").unwrap();
+
+        assert_eq!(rows, [[build_bytes("bob")]]);
+    }
+
+    #[test]
+    fn select_should_find_rows_by_index_range_in_index_order() {
+        let path = temp_path();
+        let db = open_database_with_indexed_users(&path);
+        let mut tx = db.begin();
+
+        let rows = collect_rows(
+            &mut tx,
+            "SELECT name FROM users WHERE age >= 25 AND age <= 40",
+        )
+        .unwrap();
+
+        assert_eq!(
+            rows,
+            [
+                [build_bytes("bob")],
+                [build_bytes("ana")],
+                [build_bytes("carl")]
+            ]
+        );
+    }
+
+    #[test]
+    fn select_should_apply_leftover_filter_after_index_range() {
+        let path = temp_path();
+        let db = open_database_with_indexed_users(&path);
+        let mut tx = db.begin();
+
+        let rows = collect_rows(
+            &mut tx,
+            "SELECT name FROM users WHERE age >= 25 AND name <> 'bob'",
+        )
+        .unwrap();
+
+        assert_eq!(rows, [[build_bytes("ana")], [build_bytes("carl")]]);
+    }
+
+    #[test]
+    fn select_should_find_row_by_primary_key() {
+        let path = temp_path();
+        let db = open_database_with_users(&path);
+        let mut tx = db.begin();
+
+        let rows = collect_rows(&mut tx, "SELECT age FROM users WHERE name = 'bob'").unwrap();
+
+        assert_eq!(rows, [[ExprValue::Int64(25)]]);
+    }
+
+    #[test]
     fn insert_should_reject_existing_primary_key() {
         let path = temp_path();
         let db = open_database_with_users(&path);
@@ -690,6 +758,16 @@ mod tests {
             &mut tx,
             "INSERT INTO users VALUES ('ana', 30), ('bob', 25), ('carl', 40)",
         );
+
+        tx.commit().unwrap();
+        db
+    }
+
+    fn open_database_with_indexed_users(path: &Path) -> Database {
+        let db = open_database_with_users(path);
+        let mut tx = db.begin();
+
+        execute_status(&mut tx, "CREATE INDEX ON users (age)");
 
         tx.commit().unwrap();
         db

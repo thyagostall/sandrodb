@@ -212,7 +212,7 @@ impl TableDef {
         Ok(table_def)
     }
 
-    pub(crate) fn index_ids(&self) -> impl Iterator<Item = IndexId> {
+    pub(crate) fn index_ids(&self) -> impl DoubleEndedIterator<Item = IndexId> {
         std::iter::once(IndexId::PrimaryKey).chain((0..self.indexes.len()).map(IndexId::Secondary))
     }
 
@@ -419,7 +419,7 @@ impl TableDef {
         }
     }
 
-    fn build_index_column_names(&self, index: IndexId) -> Vec<&str> {
+    pub(crate) fn build_index_column_names(&self, index: IndexId) -> Vec<&str> {
         match index {
             IndexId::PrimaryKey => self
                 .primary_key_columns()
@@ -437,6 +437,11 @@ impl TableDef {
     fn load_column_position(&self, name: &str) -> usize {
         self.find_column_position(name)
             .expect("index columns exist in the table")
+    }
+
+    pub(crate) fn find_value_type(&self, name: &str) -> Option<ValueType> {
+        self.find_column_position(name)
+            .map(|position| self.columns[position].value_type)
     }
 
     fn find_column_position(&self, name: &str) -> Option<usize> {
