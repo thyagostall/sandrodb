@@ -1,3 +1,4 @@
+use std::fmt;
 use std::mem;
 
 use crate::database::{Database, DatabaseTransaction};
@@ -31,12 +32,28 @@ pub enum Warning {
     TransactionMissing,
 }
 
+impl fmt::Display for Warning {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Warning::TransactionAlreadyOpen => {
+                write!(f, "there is already a transaction in progress")
+            }
+
+            Warning::TransactionMissing => write!(f, "there is no transaction in progress"),
+        }
+    }
+}
+
 impl<'a> Session<'a> {
     pub fn new(database: &'a Database) -> Session<'a> {
         Session {
             database,
             transaction: SessionTransaction::Idle,
         }
+    }
+
+    pub fn is_idle(&self) -> bool {
+        matches!(self.transaction, SessionTransaction::Idle)
     }
 
     pub fn execute(&mut self, sql: &str) -> Result<QueryResult> {
@@ -419,6 +436,33 @@ mod tests {
         drop(session);
 
         assert_eq!(read_names(&mut Session::new(&db)), ["ana"]);
+    }
+
+    #[test]
+    fn is_idle_should_be_true_without_transaction() {
+        let path = temp_path();
+        let db = open_database_with_users(&path);
+
+        assert!(Session::new(&db).is_idle());
+    }
+
+    #[test]
+    fn is_idle_should_be_false_in_open_transaction() {
+        let path = temp_path();
+        let db = open_database_with_users(&path);
+        let mut session = Session::new(&db);
+
+        execute_all(&mut session, &["BEGIN"]);
+
+        assert!(!session.is_idle());
+    }
+
+    #[test]
+    fn is_idle_should_be_false_in_failed_transaction() {
+        let path = temp_path();
+        let db = open_database_with_users(&path);
+
+        assert!(!open_failed_session(&db).is_idle());
     }
 
     fn open_database_with_users(path: &Path) -> Database {

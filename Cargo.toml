@@ -4,11 +4,16 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+async-trait = "0.1.95"
+futures = { version = "0.3.34", default-features = false }
 memmap2 = "0.9.12"
+pgwire = { version = "0.44.0", default-features = false, features = ["server-api"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sqlparser = { version = "0.64.0", features = ["serde"] }
+tokio = { version = "1.55.1", default-features = false, features = ["rt-multi-thread", "macros", "net"] }
 
 [dev-dependencies]
+bytes = "1.12.2"
 libc = "0.2.192"
 tempfile = "3.27.0"
