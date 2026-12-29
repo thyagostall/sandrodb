@@ -2,13 +2,20 @@ use std::cmp::Ordering;
 
 use crate::error::{Error, Result};
 use crate::query::{BinaryOperator, Expr, UnaryOperator};
-use crate::table::{Record, Value};
+use crate::table::{Record, TableDef, Value, ValueType};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExprValue {
     Bool(bool),
     Int64(i64),
     Bytes(Vec<u8>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExprType {
+    Bool,
+    Int64,
+    Bytes,
 }
 
 impl ExprValue {
@@ -40,6 +47,32 @@ impl From<Value> for ExprValue {
     }
 }
 
+impl From<ValueType> for ExprType {
+    fn from(value_type: ValueType) -> ExprType {
+        match value_type {
+            ValueType::Int64 => ExprType::Int64,
+            ValueType::Bytes => ExprType::Bytes,
+        }
+    }
+}
+
+pub fn infer_type(expr: &Expr, table_def: &TableDef) -> Result<ExprType> {
+    match expr {
+        Expr::Column(column) => table_def
+            .find_value_type(column)
+            .map(ExprType::from)
+            .ok_or_else(|| Error::UnknownColumn(column.clone())),
+
+        Expr::Literal(value) => Ok(ExprType::from(value.value_type())),
+
+        Expr::Unary(UnaryOperator::Not, _) => Ok(ExprType::Bool),
+
+        Expr::Unary(UnaryOperator::Negate, _) => Ok(ExprType::Int64),
+
+        Expr::Binary(operator, _, _) => Ok(infer_binary_type(*operator)),
+    }
+}
+
 pub fn evaluate(expr: &Expr, row: &Record) -> Result<ExprValue> {
     match expr {
         Expr::Column(column) => row
@@ -55,6 +88,24 @@ pub fn evaluate(expr: &Expr, row: &Record) -> Result<ExprValue> {
         Expr::Binary(operator, left, right) => {
             evaluate_binary(*operator, evaluate(left, row)?, evaluate(right, row)?)
         }
+    }
+}
+
+fn infer_binary_type(operator: BinaryOperator) -> ExprType {
+    match operator {
+        BinaryOperator::Or
+        | BinaryOperator::And
+        | BinaryOperator::Equal
+        | BinaryOperator::NotEqual
+        | BinaryOperator::Less
+        | BinaryOperator::LessEqual
+        | BinaryOperator::Greater
+        | BinaryOperator::GreaterEqual => ExprType::Bool,
+
+        BinaryOperator::Add
+        | BinaryOperator::Subtract
+        | BinaryOperator::Multiply
+        | BinaryOperator::Divide => ExprType::Int64,
     }
 }
 
@@ -176,6 +227,67 @@ fn build_operand_error(operator: BinaryOperator, left: &ExprValue, right: &ExprV
 mod tests {
     use super::*;
     use crate::query::parse_expr;
+    use crate::table::Column;
+
+    #[test]
+    fn infer_type_should_reject_unknown_column() {
+        let inferred = infer_type(&parse_expr("email").unwrap(), &build_user_table());
+
+        assert!(matches!(inferred, Err(Error::UnknownColumn(column)) if column == "email"));
+    }
+
+    #[test]
+    fn infer_type_should_return_int64_for_int64_column() {
+        assert_eq!(infer_type_on_user("age"), ExprType::Int64);
+    }
+
+    #[test]
+    fn infer_type_should_return_bytes_for_bytes_column() {
+        assert_eq!(infer_type_on_user("name"), ExprType::Bytes);
+    }
+
+    #[test]
+    fn infer_type_should_return_int64_for_int64_literal() {
+        assert_eq!(infer_type_on_user("1"), ExprType::Int64);
+    }
+
+    #[test]
+    fn infer_type_should_return_bytes_for_bytes_literal() {
+        assert_eq!(infer_type_on_user("'bob'"), ExprType::Bytes);
+    }
+
+    #[test]
+    fn infer_type_should_return_int64_for_negate() {
+        assert_eq!(infer_type_on_user("-age"), ExprType::Int64);
+    }
+
+    #[test]
+    fn infer_type_should_return_int64_for_arithmetic() {
+        for sql in ["age + 1", "age - 1", "age * 2", "age / 2"] {
+            assert_eq!(infer_type_on_user(sql), ExprType::Int64, "{sql}");
+        }
+    }
+
+    #[test]
+    fn infer_type_should_return_bool_for_not() {
+        assert_eq!(infer_type_on_user("NOT age = 1"), ExprType::Bool);
+    }
+
+    #[test]
+    fn infer_type_should_return_bool_for_comparison() {
+        for sql in [
+            "age = 1", "age <> 1", "age < 1", "age <= 1", "age > 1", "age >= 1",
+        ] {
+            assert_eq!(infer_type_on_user(sql), ExprType::Bool, "{sql}");
+        }
+    }
+
+    #[test]
+    fn infer_type_should_return_bool_for_logic() {
+        for sql in ["age = 1 OR age = 2", "age = 1 AND age = 2"] {
+            assert_eq!(infer_type_on_user(sql), ExprType::Bool, "{sql}");
+        }
+    }
 
     #[test]
     fn evaluate_should_reject_unknown_column() {
@@ -375,8 +487,21 @@ mod tests {
         assert_eq!(evaluate_on_user("-7 / 2"), ExprValue::Int64(-3));
     }
 
+    fn build_user_table() -> TableDef {
+        let columns = vec![
+            Column::new("name", ValueType::Bytes),
+            Column::new("age", ValueType::Int64),
+        ];
+
+        TableDef::new("users", columns, 1).unwrap()
+    }
+
     fn build_user_row() -> Record {
         Record::new().add_bytes("name", b"ana").add_int64("age", 30)
+    }
+
+    fn infer_type_on_user(sql: &str) -> ExprType {
+        infer_type(&parse_expr(sql).unwrap(), &build_user_table()).unwrap()
     }
 
     fn evaluate_on_user(sql: &str) -> ExprValue {

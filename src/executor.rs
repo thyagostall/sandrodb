@@ -1,6 +1,6 @@
 use crate::database::{DatabaseTransaction, Direction, Scanner};
 use crate::error::{Error, Result};
-use crate::evaluation::{ExprValue, evaluate};
+use crate::evaluation::{ExprType, ExprValue, evaluate, infer_type};
 use crate::planner::{build_index_bounds, plan_index};
 use crate::query::{
     Assignment, CreateIndex, Delete, Expr, Insert, Scan, Select, SelectOutput, Statement, Update,
@@ -9,9 +9,15 @@ use crate::query::{
 use crate::table::{Record, TableDef};
 
 pub struct ResultSet<'a> {
-    columns: Vec<String>,
+    columns: Vec<ResultColumn>,
     rows: Box<dyn Iterator<Item = Result<Vec<ExprValue>>> + 'a>,
     status: CommandStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultColumn {
+    pub name: String,
+    pub expr_type: ExprType,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +40,7 @@ struct MatchingRows<'a> {
 }
 
 impl<'a> ResultSet<'a> {
-    pub fn columns(&self) -> &[String] {
+    pub fn columns(&self) -> &[ResultColumn] {
         &self.columns
     }
 
@@ -158,7 +164,7 @@ impl<'a> DatabaseTransaction<'a> {
 
     fn execute_select(&self, select: Select) -> Result<ResultSet<'_>> {
         let table_def = self.load_table_def(&select.scan.table)?;
-        let columns = build_output_names(&select.outputs, &table_def);
+        let columns = build_result_columns(&select.outputs, &table_def)?;
         let matching_rows = MatchingRows::new(self, &select.scan)?;
 
         let outputs = select.outputs;
@@ -240,16 +246,30 @@ fn is_matching_row(row: &Record, filter: Option<&Expr>) -> Result<bool> {
     }
 }
 
-fn build_output_names(outputs: &[SelectOutput], table_def: &TableDef) -> Vec<String> {
+fn build_result_columns(
+    outputs: &[SelectOutput],
+    table_def: &TableDef,
+) -> Result<Vec<ResultColumn>> {
     outputs
         .iter()
         .flat_map(|output| match output {
             SelectOutput::AllColumns => table_def
                 .column_names()
                 .into_iter()
-                .map(str::to_string)
+                .map(|column_name| {
+                    (
+                        column_name.to_string(),
+                        Expr::Column(column_name.to_string()),
+                    )
+                })
                 .collect(),
-            SelectOutput::Expr { name, .. } => vec![name.clone()],
+
+            SelectOutput::Expr { name, expr } => vec![(name.clone(), expr.clone())],
+        })
+        .map(|(name, expr)| {
+            let expr_type = infer_type(&expr, table_def)?;
+
+            Ok(ResultColumn { name, expr_type })
         })
         .collect()
 }
@@ -404,7 +424,13 @@ mod tests {
         let columns = result_set.columns().to_vec();
         let rows: Vec<Vec<ExprValue>> = result_set.collect::<Result<_>>().unwrap();
 
-        assert_eq!(columns, ["name", "age"]);
+        assert_eq!(
+            columns,
+            [
+                build_result_column("name", ExprType::Bytes),
+                build_result_column("age", ExprType::Int64),
+            ]
+        );
         assert_eq!(
             rows,
             [
@@ -416,14 +442,23 @@ mod tests {
     }
 
     #[test]
-    fn select_should_name_columns_after_outputs() {
+    fn select_should_describe_output_columns() {
         let path = temp_path();
         let db = open_database_with_users(&path);
         let mut tx = db.begin();
 
-        let result_set = tx.execute("SELECT name, age + 1 FROM users").unwrap();
+        let result_set = tx
+            .execute("SELECT name, age + 1, age > 26 FROM users")
+            .unwrap();
 
-        assert_eq!(result_set.columns(), ["name", "age + 1"]);
+        assert_eq!(
+            result_set.columns(),
+            [
+                build_result_column("name", ExprType::Bytes),
+                build_result_column("age + 1", ExprType::Int64),
+                build_result_column("age > 26", ExprType::Bool),
+            ]
+        );
     }
 
     #[test]
@@ -810,6 +845,13 @@ mod tests {
 
     fn collect_rows(tx: &mut DatabaseTransaction, sql: &str) -> Result<Vec<Vec<ExprValue>>> {
         tx.execute(sql)?.collect()
+    }
+
+    fn build_result_column(name: &str, expr_type: ExprType) -> ResultColumn {
+        ResultColumn {
+            name: name.to_string(),
+            expr_type,
+        }
     }
 
     fn build_user_values(name: &str, age: i64) -> Vec<ExprValue> {
