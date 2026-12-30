@@ -1,6 +1,7 @@
 # SandroDB
 
 A small relational database server written from scratch in Rust, to learn how databases work.
+Much of the underlying architecture came from [Build Your Own Database From Scratch](https://build-your-own.org/database/), by James Smith.
 
 ## Running
 
@@ -99,5 +100,3 @@ We implement optimistic locking, and conflict detection is done through read and
 ```sh
 cargo test
 ```
-
-Started from [Build Your Own Database From Scratch](https://build-your-own.org/database/), by James Smith.
