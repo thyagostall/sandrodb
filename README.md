@@ -8,7 +8,7 @@ Much of the underlying architecture came from [Build Your Own Database From Scra
 Needs Linux and Rust 1.89 or newer.
 
 ```sh
-cargo run
+cargo run --release
 psql -h 127.0.0.1   # in another terminal
 ```
 
